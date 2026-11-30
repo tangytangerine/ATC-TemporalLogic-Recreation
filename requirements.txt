@@ -1,0 +1,21 @@
+# Python environment for this project. Create and fill it with
+#
+#     python3 -m venv .venv
+#     .venv/bin/pip install -r requirements.txt
+#
+# and then run everything through .venv/bin/python (or activate it first).
+#
+# The pipeline's packages are pinned to the versions it was validated with
+# on Python 3.13, so results do not drift when it is re-run.
+
+numpy==2.1.3
+pandas==2.2.3
+scipy==1.15.3
+scikit-learn==1.6.1
+pyarrow==19.0.0
+matplotlib==3.10.0
+requests==2.32.3
+
+# OpenSky's historical database (Trino), for scripts/pull_opensky_history.py.
+# Brings in trino, minio, httpx, pyjwt and a few more.
+pyopensky==2.19

@@ -1,0 +1,6 @@
+# The paper under replication: copyrighted, so not ours to distribute.
+/paper.pdf
+
+# Everything the pipeline downloads or produces: the OpenSky archive, the
+# trajectories, and the results of every stage.
+/data/
