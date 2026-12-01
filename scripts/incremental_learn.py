@@ -27,20 +27,55 @@ order doing the same.
 
   how to update     For every model, P is its Eq. (3) cost on the flights it
                     was learned from and Q the same cost on the flights
-                    recorded since. Their relative change |P - Q| / P is the
-                    dissimilarity measure, and by it each model gets one of
-                    three update types:
+                    recorded since, its tightness measured against their
+                    own centroid as Eq. (3) defines it. Their relative change
+                    |P - Q| / P is the dissimilarity measure, and by it each
+                    model gets one of three update types:
 
-                      |P - Q| / P <  0.25   parameter update: bounds fitted
-                                            again, breakpoints kept
-                            0.25 ... 0.75   structure update: breakpoints found
-                                            again on the new centroid, then bounds
-                                   > 0.75   new pattern update: every model of
-                                            the set learned again
+                      |P - Q| / P < t1        parameter update: bounds fitted
+                                              again, breakpoints kept
+                                t1 ... t2     structure update: breakpoints found
+                                              again on the new centroid, then bounds
+                                     > t2     new pattern update: the flights do
+                                              not belong to this pattern
 
-                    After each update each threshold becomes the average of
-                    itself and (0.25 or 0.75) x Q / P, so that they start at
-                    0.25 and 0.75 and then follow the cost on new flights.
+                    t1 and t2 start at the paper's 0.25 and 0.75. They suit
+                    this data as long as an update's flights are the
+                    pattern's own, which is what admission (see assign())
+                    sees to. Q counts every flight outside the bounds times
+                    1 / (alpha N'), so with alpha 0.0002 and the hundred-odd
+                    flights of an update, a few flights that do not belong
+                    outweigh the tightness. On the base period, batches of a
+                    pattern's own members had a median dissimilarity of 0.05,
+                    and 5% of them were above 0.75.
+                    --calibrate-thresholds starts t1 and t2 from the base
+                    period instead (see calibrate()).
+
+                    Parameter and structure updates refit on the set's memory
+                    of past flights together with the new ones, so the model
+                    keeps what it learned before, as the paper asks: "the
+                    models before the update [are] a representative summary
+                    of the past dataset". The memory is a random sample, at
+                    most --memory flights, of the flights the set was last
+                    fitted on. Old flights therefore fade a little at each
+                    update rather than being dropped at once. A memory without
+                    a cap would amount to the batch relearning the paper sets
+                    out to avoid.
+
+                    A new pattern update leaves the existing model set as it
+                    is: the flights go to the pool of flights that joined no
+                    pattern, where they are clustered and, with enough like
+                    them, become a new pattern beside the old one. Only the
+                    horizontal model can call for a new pattern, patterns
+                    being horizontal; a profile model (altitude, speed, STE,
+                    SPER) that is that far off gets a structure update.
+
+                    After each evaluation each threshold becomes the average
+                    of itself and its starting value x Q / P, Q / P relative
+                    to its median in the calibration (1 for the paper's
+                    thresholds): this is the paper's moving average "using
+                    the value of Q". Traffic as ordinary as the
+                    calibration's leaves the thresholds where they started.
 
 The library holds a model set per pattern AND runway configuration, learned
 only from the flights of that configuration, as in the paper's LaGuardia
@@ -63,13 +98,20 @@ happens here beyond the rules above:
     the top of learn_models.py shows why one is needed). A configuration's
     first hundred flights of a pattern become its first model set.
   * a new flight joins the pattern whose centroid path is nearest, provided
-    the mean lateral deviation is within ASSIGN_SLACK pattern radii. A
-    flight that joins none waits, with the others of its runway group, to
+    the mean lateral deviation is within ASSIGN_SLACK pattern radii and the
+    flight is within the clustering's eps of at least one flight the
+    pattern was learned from, under any configuration. That is DBSCAN's rule for joining
+    a cluster, so an update's flights are the pattern's own, as in the base
+    learning. One cost: a flight that strays far off its corridor joins
+    nothing and is not scored, just as DBSCAN's noise is not in the base
+    learning. A flight that joins none waits, with the others of its runway group, to
     form a pattern of its own: at each trigger their cluster is tried, and
     every cluster with at least --min-flights flights becomes a pattern.
-    That is the new pattern update for a runway that only came into use
-    after the base period; it takes as much evidence as the base learning,
-    so the main patterns of a newly used runway appear after a few days.
+    The flights a new pattern update sends away wait in the same pool.
+    That is also how a runway that only came into use after the base
+    period gets its patterns; it takes as much evidence as the base
+    learning, so the main patterns of a newly used runway appear after a
+    few days.
     After --pending-triggers triggers without joining one, a flight is
     noise, as in the base learning.
   * alpha is the same for every model, as in the paper. A model set
@@ -80,8 +122,9 @@ happens here beyond the rules above:
     N flights).
   * a flight is scored when its segment ends, by the model set of its
     configuration if the library has one (on arrival; an operating system
-    could do no better), and again whenever a set is fitted from flights
-    that include it. The last scoring is what the paper's tables count,
+    could do no better), and again by the set fitted at the trigger that
+    ends its wait. Flights recalled from memory for a later fit are not
+    scored again. The last scoring is what the paper's tables count,
     models there being judged by the flights they were learned from.
 
   --trigger daily updates the library every midnight and never looks at the
@@ -99,6 +142,8 @@ Outputs: data/incremental/flight_scores.csv    every flight with a runway:
                                                   dissimilarity, update type
          data/incremental/anomaly_summary.csv  anomalies per 1000 flights,
                                                   as in the paper's Tables 1-3
+         data/incremental/calibration.csv      the starting thresholds per
+                                                  operation and feature
          data/incremental/library_final.json   the library at the end
          data/incremental/figures/*.png        models before and after the
                                                   first structure updates
@@ -125,13 +170,19 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cluster_trajectories as ct  # noqa: E402
 import learn_models as lm          # noqa: E402
 
-THRESHOLDS = (0.25, 0.75)  # dissimilarity below the first: parameter update; above the second: new pattern
+THRESHOLDS = (0.25, 0.75)  # the paper's: dissimilarity below the first: parameter update; above the second: new pattern
+CALIB_QUANTILES = (0.5, 0.99)  # calibrated thresholds: these quantiles of the dissimilarity of ordinary traffic
+CALIB_FIT_SHARE = 0.7      # calibration fits on a base model set's earliest 70% of flights, scores the rest
+CALIB_MIN = 20             # dissimilarities needed to calibrate an operation and feature; else the paper's
 WINDOW_BINS = 8            # a runway is in use while it carries >= SHARE of the last 2 h of movements
 SHARE = 0.2
 MIN_OPS = 16               # ...and at least this many movements were counted in that time
 CONFIRM_BINS = 4           # a change is an event once it has held this long (1 h)
 DAILY_UTC_HOUR = 4         # midnight local time (UTC-4): the baseline's nightly update
-ASSIGN_SLACK = 1.25        # a flight joins the nearest pattern within this many pattern radii
+ASSIGN_SLACK = 1.25        # a flight joins the nearest pattern within this many pattern radii ...
+ADMIT_MEMBERS = 1000       # ... and within eps of one of (a sample of up to this many of) its flights; see assign()
+MEMORY = 1000              # past flights a model set keeps to refit on with the new ones; see --memory
+RNG = np.random.default_rng(0)  # which flights the memory keeps: fixed seed, so a replay is reproducible
 PIECE_NM = 7.0             # a typical piece of a model, for fitting_alpha()
 LEVELS = ("parameter", "structure", "new")
 TAG = {"departure": "DEP", "arrival": "ARR"}
@@ -222,6 +273,7 @@ class ModelSet:
 
     def __init__(self, models, P, grid, step, op, fitted_at):
         self.models, self.grid, self.fitted_at, self.version = models, grid, fitted_at, 1
+        self.start = {f: (THRESHOLDS[0], THRESHOLDS[1], 1.0) for f in lm.FEATURES}   # see begin()
         self.thresholds = {f: list(THRESHOLDS) for f in lm.FEATURES}
         for m in models.values():
             m["r_min"] = float(np.nanmin(m["r"]))
@@ -237,6 +289,17 @@ class ModelSet:
         dev = dev[np.isfinite(dev)]
         self.radius = max(float(ct.EPS[op]), float(dev.max()) if dev.size else 0.0)
         self.n_learned = int(models["horizontal"]["n_flights"])     # flights it was learned from
+        self.memory = None        # (feature-table rows, paths) of past flights to refit on; see remember()
+        keep = np.sort(RNG.choice(len(P), ADMIT_MEMBERS, replace=False)) if len(P) > ADMIT_MEMBERS else slice(None)
+        self.members = np.asarray(P)[keep]                       # paths a new flight must be near to join; see assign()
+
+    def begin(self, start):
+        """Start the thresholds from calibrated values, {feature: (t1, t2, typical Q / P)};
+        None keeps the paper's 0.25 and 0.75 (with a typical Q / P of 1)."""
+        if start:
+            self.start = dict(start)
+            self.thresholds = {f: [s[0], s[1]] for f, s in self.start.items()}
+        return self
 
     def series(self, tab, P):
         """{feature: (flights x grid points)} of the features on each model's domain, flights in sorted order."""
@@ -270,6 +333,17 @@ class Pattern:
         """The model set to judge flights of configuration `cfg` with: their own, else the latest."""
         return self.sets.get(cfg) or (self.latest() if self.sets else None)
 
+    def admission(self, cfg, cap=ADMIT_MEMBERS, rng=RNG):
+        """What assign() judges a flight of configuration `cfg` by: the centroid path and radius of
+        set_for(cfg), and the flights of every configuration's model set, at most `cap` of them.
+        A pattern is horizontal and the clustering formed it from all configurations' flights,
+        so one configuration's few hundred would turn away flights DBSCAN would have kept."""
+        s = self.set_for(cfg)
+        members = np.concatenate([m.members for m in self.sets.values()])
+        if len(members) > cap:
+            members = members[np.sort(rng.choice(len(members), cap, replace=False))]
+        return SimpleNamespace(center=s.center, radius=s.radius, members=members)
+
     def absorb(self, cfg, tab, P):
         """Flights recorded under one configuration wait for that configuration's next update.
 
@@ -291,6 +365,30 @@ def rows_of(tab: pd.DataFrame, ids) -> pd.DataFrame:
     """The feature-table rows of the given flights, flights in the order of `ids`."""
     pos = tab.groupby("flight_id", sort=False).indices
     return tab.iloc[np.concatenate([pos[f] for f in ids])]
+
+
+def merge_flights(*sets):
+    """Several (feature-table rows, paths) sets as one, flights in sorted id order, the
+    order series() gives their rows in. None or empty sets are skipped."""
+    sets = [s for s in sets if s is not None and len(s[1])]
+    if len(sets) == 1:
+        return sets[0]
+    ids = np.concatenate([s[0].flight_id.unique() for s in sets])
+    order = np.argsort(ids, kind="stable")
+    tab = pd.concat([s[0] for s in sets], ignore_index=True)
+    return rows_of(tab, ids[order]), np.concatenate([s[1] for s in sets])[order]
+
+
+def remember(tab, P, cap, rng=RNG):
+    """A model set's memory: a random sample of at most `cap` of the flights it was just fitted
+    on, kept in their order. None when cap is 0: the set then forgets its flights."""
+    if cap <= 0:
+        return None
+    n = len(P)
+    if n <= cap:
+        return tab, P
+    keep = np.sort(rng.choice(n, cap, replace=False))
+    return rows_of(tab, tab.flight_id.unique()[keep]), P[keep]
 
 
 def split_by(cfg):
@@ -318,21 +416,63 @@ def fitting_alpha(alpha, n, scaling=True):
 
 
 def cost_of(model, S) -> float:
-    """The model's Eq. (3) cost on a set of flights: f = tightness - eps + hinge / (alpha N)."""
+    """The model's Eq. (3) cost on a set of flights: f = tightness - eps + hinge / (alpha N).
+
+    S: (flights x the model's grid points). The tightness is, as Eq. (3) defines it, the
+    cumulative absolute distance between the bounds and the centroid of these flights. While
+    their centroid lies between the bounds that is the band's width, as for the flights the model
+    was learned from; where it strays outside, twice the excursion is added. Where none of the
+    flights has data the band's width counts.
+    """
     mu = np.asarray(model["u"])
+    S = np.asarray(S, float).reshape(-1, len(mu))
     r = np.array([lm.score(model, mu, s)[0] for s in S])
     hinge = float(np.nansum(np.maximum(0.0, model["eps"] / 2.0 - r)))
-    return model["tightness"] - model["eps"] + hinge / (model["alpha"] * len(S))
+    up, lo = np.asarray(model["w_up"]), np.asarray(model["w_lo"])
+    c = lm.nanmean(S - np.asarray(model["center"]))             # their centroid, as an offset from the model's
+    dist = np.where(np.isfinite(c), np.abs(up - c) + np.abs(c + lo), up + lo)
+    du = float(np.mean(np.diff(mu))) if len(mu) > 1 else 1.0
+    return float((dist * du).sum()) - model["eps"] + hinge / (model["alpha"] * len(S))
 
 
 def assign(P, op, patterns, sets):
-    """Index in `patterns` of the pattern each flight joins, -1 for none: the nearest centroid path
-    (sets[i] being the model set patterns[i] is judged by) within ASSIGN_SLACK of that set's radius."""
+    """Index in `patterns` of the pattern each flight joins, -1 for none.
+
+    sets[i] is what patterns[i] is judged by (Pattern.admission(): centroid
+    path, radius, members). A flight joins the pattern with the nearest
+    centroid path among those it is admitted to. It is admitted to one
+    when two things hold:
+      * its path lies within ASSIGN_SLACK of the radius of the centroid
+        path, a quick first filter; and
+      * it lies within the clustering's eps of at least one flight the
+        pattern was learned from, under any configuration (members). This
+        is DBSCAN's rule for joining a cluster, applied to new flights, with
+        any member standing in for a core flight. Without it a flight joins
+        whatever centroid it is near, including flights the clustering would
+        have called noise or given to a sibling pattern. A few of them in an
+        update's batch make its dissimilarity |P - Q| / P call for a new
+        pattern.
+    On the base period of the archive (later flights against patterns
+    fitted on the earlier ones), the rule admits 95% of a pattern's members
+    to it and 2% of the flights that belong to no pattern. Batches of the
+    flights it admits have a median dissimilarity of 0.05, as batches of
+    members do; with the centroid filter alone, 12% of the admitted flights
+    were not members and the median was 1.6.
+    A set without members (as in a test) is judged by the centroid alone.
+    """
     if not patterns or not len(P):
         return np.full(len(P), -1)
     dev = ct.deviation(P, np.array([s.center for s in sets]))
     limit = np.array([max(ct.EPS[op], ASSIGN_SLACK * s.radius) for s in sets])
     dev = np.where(np.isfinite(dev) & (dev <= limit), dev, np.inf)
+    for k, s in enumerate(sets):
+        cand = np.flatnonzero(np.isfinite(dev[:, k]))
+        members = getattr(s, "members", None)
+        if not len(cand) or members is None or not len(members):
+            continue
+        # (members, candidates); the small set goes second, deviation() loops over it
+        nearest = ct.deviation(members, P[cand]).min(0)
+        dev[cand[nearest > ct.EPS[op]], k] = np.inf
     best = dev.argmin(1)
     return np.where(np.isfinite(dev[np.arange(len(P)), best]), best, -1)
 
@@ -480,15 +620,18 @@ def plot_update(out_path, pid, before, after, cfg, tab, P, feature):
 # ---------------------------------------------------------------- learning patterns from flights
 
 def add_patterns(name, airport, op, runway, tab, P, cluster, cfg, flights, args, fitted_at,
-                 scores, patterns, groups):
+                 scores, patterns, groups, collect=None):
     """Learn a Pattern for every cluster with at least --min-flights flights.
 
     Within a pattern the flights of each runway configuration (cfg, one
     entry per flight) are learned on their own: a configuration needs
     --min-flights flights of its own for its model set, and the others wait
     in the pattern for a later update. Flights that get a model set are
-    scored with it. name(c) gives the id of cluster c. Returns
-    {flight_id: pattern id} for the flights that joined one.
+    scored with it, and the set's thresholds start from args.start, the
+    calibration of its operation. name(c) gives the id of cluster c. With
+    `collect`, every model set's (operation, pattern id, flights' rows,
+    paths) is appended to it, for calibrate(). Returns {flight_id: pattern
+    id} for the flights that joined one.
     """
     joined = {}
     ids = tab.flight_id.unique()
@@ -511,15 +654,19 @@ def add_patterns(name, airport, op, runway, tab, P, cluster, cfg, flights, args,
                 continue
             alpha = fitting_alpha(args.alpha, len(mm), args.alpha_scaling)
             ms = ModelSet(lm.pattern_models(pid, tab_k, flights.grid, alpha), P_k, flights.grid,
-                          ct.STEP_NM, op, fitted_at)
+                          ct.STEP_NM, op, fitted_at).begin(args.start.get(op))
+            ms.memory = remember(tab_k, P_k, args.memory)
             pat.sets[k] = ms
+            if collect is not None:
+                collect.append((op, pid, tab_k, P_k))
             scores.update(score_rows(pat, ms, k, tab_k, P_k, False, fitted_at, flights.gate))
     return joined
 
 
-def base_library(airport, rows, cfg_at, flights, args, start, scores, patterns, groups):
+def base_library(airport, rows, cfg_at, flights, args, start, scores, patterns, groups, collect=None):
     """The base learning on the batch before `start`: every runway group's patterns, with a model
-    set per configuration, and the batch's flights scored or set aside with the reason."""
+    set per configuration, and the batch's flights scored or set aside with the reason. With
+    `collect`, every model set's flights are appended to it, as add_patterns() does."""
     for (op, runway), g in rows.groupby(["op", "runway"]):
         cfg = np.array([cfg_at(f) for f in g.flight_id], dtype=object)
         if (airport, runway) not in flights.ends:
@@ -532,7 +679,7 @@ def base_library(airport, rows, cfg_at, flights, args, start, scores, patterns, 
             continue
         _, _, _, role, _, _, cluster = ct.cluster_group(P, op, min_overlap=flights.min_overlap)
         joined = add_patterns(lambda c: f"{airport}-{TAG[op]}-{runway}-P{c}", airport, op, runway,
-                              tab, P, cluster, cfg, flights, args, start, scores, patterns, groups)
+                              tab, P, cluster, cfg, flights, args, start, scores, patterns, groups, collect)
         for i, s in enumerate(g.itertuples()):
             if s.flight_id in joined:
                 continue
@@ -542,33 +689,117 @@ def base_library(airport, rows, cfg_at, flights, args, start, scores, patterns, 
 
 # ---------------------------------------------------------------- the updates
 
+def to_pool(pending, key, tab, P, cfg):
+    """Flights that belong to no pattern join their runway group's pool, where they wait to form
+    one of their own. tab: their feature-table rows, P: their paths, cfg: one configuration each."""
+    pool = pending.setdefault(key, dict(tab=tab.iloc[:0], P=np.zeros((0,) + P.shape[1:]),
+                                        cfg=np.zeros(0, dtype=object), tries=np.zeros(0, int), tried_at=0))
+    pool["tab"] = pd.concat([pool["tab"], tab], ignore_index=True)
+    pool["P"] = np.concatenate([pool["P"], P])
+    pool["cfg"] = np.r_[pool["cfg"], np.asarray(cfg, dtype=object)]
+    pool["tries"] = np.r_[pool["tries"], np.zeros(len(P), int)]
+
+
+def calibrate(base_sets, args, grid, quantiles=CALIB_QUANTILES):
+    """Starting thresholds per operation and feature, from ordinary traffic of the base period.
+
+    Used only with --calibrate-thresholds; by default the thresholds start at
+    the paper's 0.25 and 0.75, which suit batches of a pattern's own flights.
+    This measures the scale of the dissimilarity |P - Q| / P on the base
+    period instead. Each base model set is fitted again on its earliest
+    CALIB_FIT_SHARE of flights (flight ids begin with the time, so id order
+    is time order), and the rest are cut, in time order, into batches of
+    --min-update-flights flights, the size of a real update. Each batch's
+    dissimilarity against the refitted set is ordinary traffic by
+    construction: the flights belong to the pattern and fly under its
+    configuration. Threshold 1 is the `quantiles[0]` quantile of these per
+    operation and feature, threshold 2 the `quantiles[1]` quantile, so that
+    ordinary traffic splits evenly between parameter and structure updates
+    and calls for a new pattern about 1% of the time. With fewer than
+    CALIB_MIN batches the paper's values are kept.
+
+    base_sets: (operation, pattern id, feature-table rows, paths) of every
+    model set of the base library. Returns ({operation: {feature: (t1, t2,
+    median Q / P)}}, one row per operation and feature for calibration.csv).
+    """
+    b = args.min_update_flights
+    seen = {}                                   # (op, feature) -> [(dissimilarity, Q / P)]
+    for op, pid, tab, P in base_sets:
+        ids = tab.flight_id.unique()
+        order = np.argsort(ids, kind="stable")
+        n_fit = max(args.min_flights, int(CALIB_FIT_SHARE * len(ids)))
+        k = (len(ids) - n_fit) // b
+        if k < 1:
+            continue
+        fit = order[:n_fit]
+        alpha = fitting_alpha(args.alpha, n_fit, args.alpha_scaling)
+        ms = ModelSet(lm.pattern_models(pid, rows_of(tab, ids[fit]), grid, alpha), P[fit], grid,
+                      ct.STEP_NM, op, 0)
+        for j in range(k):
+            sel = order[n_fit + j * b:n_fit + (j + 1) * b]
+            S = ms.series(rows_of(tab, ids[sel]), P[sel])
+            for f in lm.FEATURES:
+                m = ms.models[f]
+                Q = cost_of(m, S[f])
+                seen.setdefault((op, f), []).append((abs(m["cost"] - Q) / m["cost"], Q / m["cost"]))
+    start, rows = {}, []
+    for op in ("departure", "arrival"):
+        for f in lm.FEATURES:
+            v = np.array(seen.get((op, f), [])).reshape(-1, 2)
+            if len(v) >= CALIB_MIN:
+                t1, t2 = (float(np.quantile(v[:, 0], q)) for q in quantiles)
+                start.setdefault(op, {})[f] = (t1, max(t2, t1), float(np.median(v[:, 1])))
+                source = "calibrated"
+            else:
+                start.setdefault(op, {})[f] = (THRESHOLDS[0], THRESHOLDS[1], 1.0)
+                source = "paper (too few batches)"
+            t1, t2, typical = start[op][f]
+            rows.append(dict(operation=op, feature=f, batches=len(v), t1=t1, t2=t2, typical_Q_over_P=typical,
+                             median_dissimilarity=float(np.median(v[:, 0])) if len(v) else np.nan,
+                             source=source))
+    return start, rows
+
+
 def dissimilarity_of(pat, ms, cfg, tab, P, updates, when, fixed):
     """Per feature: the dissimilarity |P - Q| / P on the waiting flights, and so the update type.
 
-    Logs one row per feature. Unless `fixed`, each threshold then becomes
-    the average of itself and its initial share of Q / P. Returns
-    ({feature: update type}, {feature: dissimilarity}).
+    Only the horizontal model can call for a new pattern, patterns being
+    horizontal: a profile model past the second threshold gets a structure
+    update. Logs one row per feature. Unless `fixed`, each threshold then
+    becomes the average of itself and its starting value times Q / P, Q / P
+    taken relative to its typical value in the calibration (1 for the
+    paper's thresholds), whatever the update type: traffic as ordinary as
+    the calibration's leaves the thresholds where they started, and traffic
+    that runs hotter raises them. Returns ({feature: update type},
+    {feature: dissimilarity}).
     """
     S = ms.series(tab, P)
-    types, d = {}, {}
+    types, d, ratio = {}, {}, {}
     n = int(tab.flight_id.nunique())
     for f in lm.FEATURES:
         m = ms.models[f]
         Q = cost_of(m, S[f])
         d[f] = abs(m["cost"] - Q) / m["cost"]
+        ratio[f] = Q / m["cost"]
         t1, t2 = ms.thresholds[f]
         types[f] = update_type(d[f], t1, t2)
+        if f != "horizontal" and types[f] == LEVELS[2]:
+            types[f] = LEVELS[1]
         updates.append(dict(time=when, pattern_id=pat.id, configuration=cfg, model_version=ms.version,
                             feature=f, n_flights=n, P=m["cost"], Q=Q, dissimilarity=d[f], t1=t1, t2=t2,
                             update=types[f], action=""))
-        if not fixed:
-            ratio = Q / m["cost"]
-            ms.thresholds[f] = [(t1 + THRESHOLDS[0] * ratio) / 2, (t2 + THRESHOLDS[1] * ratio) / 2]
+    if not fixed:
+        for f in lm.FEATURES:
+            t1, t2 = ms.thresholds[f]
+            s1, s2, typical = ms.start[f]
+            r = ratio[f] / typical            # 1 for traffic as ordinary as the calibration's
+            ms.thresholds[f] = [(t1 + s1 * r) / 2, (t2 + s2 * r) / 2]
     return types, d
 
 
 def refit(pat, ms, tab, P, types, grid, alpha):
-    """Parameter and structure updates of one model set: fitted again from the flights waiting for it.
+    """Parameter and structure updates of one model set: fitted again from the flights given, in
+    the replay its memory of past flights together with those waiting for it.
 
     A parameter update keeps a model's breakpoints and fits its bounds
     again; a structure update finds the breakpoints again on the new
@@ -618,8 +849,21 @@ def replay(airport, flights, args, trig, scores, updates, events, figures):
     start, times, stop = trig["start"], trig["times"], trig["stop"]
     patterns, groups = {}, {}
     pending = {}                        # runway group -> flights waiting to form a pattern of their own
+    args.start, base_sets = {}, []      # the base library first, with the paper's thresholds ...
     base_library(airport, all_rows[all_rows.gate_time < start], trig["cfg_at"], flights, args, start,
-                 scores, patterns, groups)
+                 scores, patterns, groups, base_sets)
+    if args.calibrate_thresholds:       # ... then, if asked, every model set starts from thresholds calibrated on it
+        args.start, rows = calibrate(base_sets, args, flights.grid, tuple(args.calibration_quantiles))
+        args.calibration_rows += [dict(airport=airport, **r) for r in rows]
+        for pat in patterns.values():
+            for ms in pat.sets.values():
+                ms.begin(args.start.get(pat.op))
+        print(f"{airport}: thresholds calibrated on the base period (quantiles "
+              f"{args.calibration_quantiles[0]:g} and {args.calibration_quantiles[1]:g} of ordinary traffic's "
+              f"dissimilarity):\n" + "\n".join(f"  {r['operation']:9s} {r['feature']:10s} {r['t1']:7.2f} {r['t2']:7.2f}"
+                                               f"   from {r['batches']} batches ({r['source']})" for r in rows),
+              flush=True)
+    del base_sets
     cuts = [start] + list(times) + [stop]
     for i, (a, b) in enumerate(zip(cuts[:-1], cuts[1:])):
         cfg = trig["cfg"][i]                      # in force over [a, b); None when configurations are not used
@@ -632,7 +876,7 @@ def replay(airport, flights, args, trig, scores, updates, events, figures):
         for (op, runway), idx in rows.groupby(["op", "runway"]).indices.items():
             cands = [patterns[p] for p in groups.get((airport, op, runway), [])]
             cands = [p for p in cands if p.sets]
-            which = assign(P[idx], op, cands, [p.set_for(cfg) for p in cands])
+            which = assign(P[idx], op, cands, [p.admission(cfg) for p in cands])
             pid_of.update({fid[j]: cands[c].id for j, c in zip(idx, which) if c >= 0})
         # 2. ... and waits there, under its configuration, for that set's next update
         for pid in sorted(set(pid_of.values())):
@@ -669,23 +913,33 @@ def replay(airport, flights, args, trig, scores, updates, events, figures):
                                                  py=old.py.copy())
                         types, d = dissimilarity_of(pat, old, k, tab_b, P_b, updates, when, args.fixed_thresholds)
                         level = max(types.values(), key=LEVELS.index)
-                        if level == "new":               # cannot represent the flights: every model learned again
-                            types = {f: "structure" for f in types}
-                            action = "new pattern: every model learned again"
-                        elif level == "structure":
+                        counts[level] += 1
+                        if level == "new":               # not this pattern's flights: the set stays as it is,
+                            for row in updates[-len(lm.FEATURES):]:      # and they try to form a pattern of their own
+                                row["action"] = "new pattern: flights sent to form one of their own; this set kept"
+                            to_pool(pending, (airport, pat.op, pat.runway), tab_b, P_b,
+                                    np.full(n_b, k, dtype=object))
+                            for f_id in tab_b.flight_id.unique():
+                                scores[f_id] = [blank_row(f_id, airport, pat.op, pat.runway, flights.gate, k,
+                                                          "waiting to form a new pattern")]
+                            done.update(tab_b.flight_id.unique())
+                            continue
+                        if level == "structure":
                             action = "breakpoints found again, then bounds"
                             moved = [x for x in lm.FEATURES if types[x] == "structure"]
                             show = max(moved, key=lambda x: d[x])       # the feature that moved most, a profile if there is one
                         else:
                             action = "bounds fitted again"
-                        alpha = fitting_alpha(args.alpha, n_b, args.alpha_scaling)
-                        models = refit(pat, old, tab_b, P_b, types, flights.grid, alpha)
-                        counts[level] += 1
+                        tab_f, P_f = merge_flights(old.memory, (tab_b, P_b))   # what it knew, and the new flights
+                        alpha = fitting_alpha(args.alpha, len(P_f), args.alpha_scaling)
+                        models = refit(pat, old, tab_f, P_f, types, flights.grid, alpha)
                         for row in updates[-len(lm.FEATURES):]:
                             row["action"] = action
-                    ms = ModelSet(models, P_b, flights.grid, ct.STEP_NM, pat.op, when)
+                    tab_f, P_f = (tab_b, P_b) if old is None else (tab_f, P_f)
+                    ms = ModelSet(models, P_f, flights.grid, ct.STEP_NM, pat.op, when).begin(args.start.get(pat.op))
+                    ms.memory = remember(tab_f, P_f, args.memory)
                     if old is not None:
-                        ms.thresholds, ms.version = old.thresholds, old.version + 1
+                        ms.start, ms.thresholds, ms.version = old.start, old.thresholds, old.version + 1
                     pat.sets[k] = ms
                     scores.update(score_rows(pat, ms, k, tab_b, P_b, False, when, flights.gate))
                     done.update(tab_b.flight_id.unique())
@@ -695,13 +949,8 @@ def replay(airport, flights, args, trig, scores, updates, events, figures):
             free = [j for j in range(n) if usable[j] and fid[j] not in pid_of and fid[j] not in done]
             for (op, runway), idx in rows.iloc[free].groupby(["op", "runway"]).indices.items():
                 idx = np.array(free)[idx]
-                pool = pending.setdefault((airport, op, runway), dict(
-                    tab=tab.iloc[:0], P=np.zeros((0, P.shape[1], 2)), cfg=np.zeros(0, dtype=object),
-                    tries=np.zeros(0, int), tried_at=0))
-                pool["tab"] = pd.concat([pool["tab"], rows_of(tab, fid[idx])], ignore_index=True)
-                pool["P"] = np.concatenate([pool["P"], P[idx]])
-                pool["cfg"] = np.r_[pool["cfg"], np.full(len(idx), cfg, dtype=object)]
-                pool["tries"] = np.r_[pool["tries"], np.zeros(len(idx), int)]
+                to_pool(pending, (airport, op, runway), rows_of(tab, fid[idx]), P[idx],
+                        np.full(len(idx), cfg, dtype=object))
             for key, pool in list(pending.items()):
                 op, runway = key[1], key[2]
                 joined = {}
@@ -818,6 +1067,8 @@ def write_outputs(args, start, scores, updates, events, figures, library):
     if len(up):
         up["time_utc"] = pd.to_datetime(up.time, unit="s").dt.strftime("%Y-%m-%d %H:%M")
     up.to_csv(os.path.join(args.out, "updates.csv"), index=False)
+    if args.calibration_rows:
+        pd.DataFrame(args.calibration_rows).to_csv(os.path.join(args.out, "calibration.csv"), index=False)
     ev = pd.DataFrame(events)
     if not len(ev):
         ev = pd.DataFrame(columns=["airport", "time", "time_utc", "kind"])
@@ -855,9 +1106,9 @@ def write_outputs(args, start, scores, updates, events, figures, library):
         one = g.drop_duplicates("flight_id")            # flights without a model have a single row
         print(f"  {apt}: {len(one)} flights | " + " | ".join(f"{k} {v}" for k, v in one.role.value_counts().items()))
     if len(up):
-        per_model = up[up.feature != "all"]
-        print(f"\nmodel sets evaluated at a trigger: {len(per_model) // len(lm.FEATURES)}; by update type: "
-              + ", ".join(f"{k} {v // len(lm.FEATURES)}" for k, v in per_model["update"].value_counts().items()))
+        per_set = up[up.feature == "horizontal"]           # one row per model set evaluated
+        print(f"\nmodel sets evaluated at a trigger: {len(per_set)}; by what was done: "
+              + ", ".join(f"{k} {v}" for k, v in per_set["action"].value_counts().items()))
         print("actions: " + "; ".join(f"{k} {v}" for k, v in up.action.value_counts().items()))
     if len(ev):
         print(f"\ntriggers: {len(ev)}; segment length in hours: median {ev.hours.median():.1f}, "
@@ -872,6 +1123,7 @@ def write_outputs(args, start, scores, updates, events, figures, library):
     else:
         print("  none: no flight was scored after the base period")
     print(f"\nwrote {args.out}/flight_scores.csv, events.csv, updates.csv, anomaly_summary.csv, library_final.json"
+          + (", calibration.csv" if args.calibration_rows else "")
           + (f", figures/ ({len(figures)})" if figures else ""))
 
 
@@ -892,6 +1144,10 @@ def main():
     ap.add_argument("--min-update-flights", type=int,
                     help="flights of one configuration recorded since a model set's last update before it is "
                          "updated at all (default: --min-flights)")
+    ap.add_argument("--memory", type=int, default=MEMORY,
+                    help="past flights a model set keeps, a random sample of those it was last fitted on, to refit "
+                         "on together with the new ones at a parameter or structure update, so that it keeps what "
+                         "it learned (default %(default)s; 0: refit on the new flights alone, forgetting the past)")
     ap.add_argument("--pending-triggers", type=int, default=30,
                     help="triggers a flight that joined no pattern waits to form one of its own before it "
                          "counts as noise (default %(default)s)")
@@ -901,7 +1157,16 @@ def main():
                          "would otherwise widen them, but about 1 in N flights is flagged, N being the flights "
                          "learned from: 35-55 per 1000 against 4-11 on KDTW (see the note at the top of this script)")
     ap.add_argument("--fixed-thresholds", action="store_true",
-                    help="keep the thresholds at 0.25 and 0.75 instead of moving them with Q / P")
+                    help="keep the thresholds where they start instead of moving them with Q / P")
+    ap.add_argument("--calibrate-thresholds", action="store_true",
+                    help="start the thresholds from quantiles of ordinary traffic's dissimilarity in the base period "
+                         "instead of the paper's 0.25 and 0.75 (see calibrate(); a base period of a month gives only "
+                         "a few dozen batches, and too few keep the paper's values)")
+    ap.add_argument("--calibration-quantiles", type=float, nargs=2, default=list(CALIB_QUANTILES),
+                    metavar=("Q1", "Q2"),
+                    help="quantiles of ordinary traffic's dissimilarity that become thresholds 1 and 2 "
+                         "(default %(default)s: half of ordinary updates are structure updates, 1%% call for a new "
+                         "pattern)")
     ap.add_argument("--window", type=int, default=WINDOW_BINS,
                     help="quarter hours of traffic over which a runway's use is judged (default %(default)s)")
     ap.add_argument("--share", type=float, default=SHARE,
@@ -919,6 +1184,10 @@ def main():
     args = ap.parse_args()
     if args.min_update_flights is None:
         args.min_update_flights = args.min_flights
+    q1, q2 = args.calibration_quantiles
+    if not 0.0 <= q1 < q2 <= 1.0:
+        sys.exit("--calibration-quantiles must be two quantiles, the first below the second")
+    args.calibration_rows = []
 
     config = pd.read_csv(os.path.join(args.traj, "airport_config.csv"))
     airports = args.airport or sorted(config.airport.unique())

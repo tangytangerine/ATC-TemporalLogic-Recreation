@@ -65,13 +65,17 @@ Six standalone scripts, each with cases whose answers are worked out by hand:
   patterns, 445 models over the 89 patterns of at least 100 flights, 69,770
   flights scored. About 8 anomalies per 1,000 flights per feature at KDTW;
   the paper's tables average 5.7 (departures) and 7.8 (arrivals).
-- **Incremental:** 249 runway-configuration triggers in 62 days; 4 to 11
-  anomalies per 1,000 flights at the last scoring; departure horizontal
-  anomalies 7.1 against 3.7 for the nightly baseline (the paper: 11 to 12.5
-  against 3.4 to 7.2).
-- **Caveat:** flags on *new* flights are unreliable (44 to 195 per 1,000,
-  rising with the age of the model), and no flag has been checked against
-  ground truth.
+- **Incremental:** 249 runway-configuration triggers in 62 days. At the
+  last scoring there are 6.6 to 17.5 anomalies per 1,000 flights.
+  Departure horizontal anomalies are 8.2 against 9.6 for the nightly
+  baseline, so the paper's result (11.2 to 12.5 against 3.4 to 7.2) is not
+  reproduced. Of the KDTW flights replayed, 47% are scored and 37% end as
+  noise (15% in the base period). New flights must lie within the
+  clustering's eps of a pattern's flights to join it, and those that join
+  none form new patterns only if enough like them gather within 30
+  triggers.
+- **Caveat:** flags on *new* flights are unreliable (34 to 118 per 1,000),
+  and no flag has been checked against ground truth.
 
 ## Where it departs from the paper
 
@@ -80,8 +84,16 @@ Six standalone scripts, each with cases whose answers are worked out by hand:
   are derived from the traffic.
 - **Chosen where the paper is silent.** The clustering distance and eps
   (0.2 nm departures, 0.3 nm arrivals), a 30-degree cap on a pattern's
-  direction span, alpha = 0.0002 for every feature, and what each update
-  type does.
+  direction span, alpha = 0.0002 for every feature, and how each update
+  type is carried out. Parameter and structure updates refit on a sample of
+  at most 1,000 past flights plus the new ones, so a model keeps what it
+  learned. A new-pattern update keeps the existing model and sends the
+  flights off to form a pattern of their own. Only the horizontal model
+  can call for a new pattern.
+- **The gap ε of Eq. (3) is always 0.** The paper's tightness term grows
+  linearly with the band, so widening the band to make room for a gap
+  always costs more than the gap gains (see `fit_bounds` in
+  `learn_models.py`).
 - **Not replicated.** Departure and arrival gates, time of day, procedures
   that tie one airport's departures to a neighbour's runways, validation
   against published minimum altitudes, and models written as temporal-logic
