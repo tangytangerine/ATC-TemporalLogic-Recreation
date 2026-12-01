@@ -229,7 +229,7 @@ class ModelSet:
         u = np.asarray(h["u"])
         self.w = np.round(u / step).astype(int)                  # the pattern's stretch of the grid
         self.px, self.py = np.asarray(h["path"]["x"]), np.asarray(h["path"]["y"])
-        self.pieces = [int(round((p - u[0]) / step)) for p in h["pieces"]]
+        self.pieces = lm.piece_indices(h)
         self.center = np.full((len(grid), 2), np.nan)
         self.center[self.w, 0], self.center[self.w, 1] = self.px, self.py
         self.domain = {f: np.round(np.asarray(m["u"]) / step).astype(int) for f, m in models.items()}
@@ -318,11 +318,11 @@ def fitting_alpha(alpha, n, scaling=True):
 
 
 def cost_of(model, S) -> float:
-    """The model's Eq. (3) cost on a set of flights: f = tightness + eps + hinge / (alpha N)."""
+    """The model's Eq. (3) cost on a set of flights: f = tightness - eps + hinge / (alpha N)."""
     mu = np.asarray(model["u"])
     r = np.array([lm.score(model, mu, s)[0] for s in S])
     hinge = float(np.nansum(np.maximum(0.0, model["eps"] / 2.0 - r)))
-    return model["tightness"] + model["eps"] + hinge / (model["alpha"] * len(S))
+    return model["tightness"] - model["eps"] + hinge / (model["alpha"] * len(S))
 
 
 def assign(P, op, patterns, sets):
@@ -591,8 +591,7 @@ def refit(pat, ms, tab, P, types, grid, alpha):
             m = lm.fit_model(mu, lat, alpha, ms.pieces)
             m["path"] = dict(u=mu.tolist(), x=px.tolist(), y=py.tolist())
         else:
-            pieces = [int(round((p - mu[0]) / ct.STEP_NM)) for p in old["pieces"]]
-            m = lm.fit_model(mu, lm.to_matrix(tab, grid, f)[:, w], alpha, pieces)
+            m = lm.fit_model(mu, lm.to_matrix(tab, grid, f)[:, w], alpha, lm.piece_indices(old))
         m.update(pattern_id=pat.id, feature=f, unit=lm.UNITS[f], flight_ids=ids)
         m["statement"] = lm.describe(m, f)
         models[f] = m

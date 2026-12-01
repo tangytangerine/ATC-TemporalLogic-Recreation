@@ -46,7 +46,7 @@ def flagged(model):
 def cost(D, w_up, w_lo, eps, alpha):
     """Eq. (3) for a band, with every slack as small as the constraints allow."""
     r, _ = lm.robustness(D, w_up, w_lo)
-    return ((w_up + w_lo) * DU).sum() + eps + np.maximum(0.0, eps / 2 - r).sum() / (alpha * len(D))
+    return ((w_up + w_lo) * DU).sum() - eps + np.maximum(0.0, eps / 2 - r).sum() / (alpha * len(D))
 
 
 def test_structure():
@@ -123,6 +123,19 @@ def test_scoring():
     return same, f"score() reproduces all {len(S)} training robustness values: {same}"
 
 
+def test_refit_pieces():
+    """Refitting a model on its own flights with its stored breakpoints, as a
+    parameter update does, gives back the same band. A climb then a level-off,
+    with a spread that grows with distance, so a band leaking from the last
+    piece into the first would show."""
+    S = np.minimum(300 * U, 3000) + rng.normal(0, 1, (300, 1)) * (30 + 40 * U)
+    m = lm.fit_model(U, S, 0.0002)
+    m2 = lm.fit_model(U, S, 0.0002, lm.piece_indices(m))
+    same = np.allclose(m["w_up"], m2["w_up"]) and np.allclose(m["w_lo"], m2["w_lo"])
+    return same and len(m["pieces"]) > 2, (f"{len(m['pieces']) - 1} pieces; band at u = {U[0]}: "
+                                           f"+{m['w_up'][0]:.0f} m, after refitting +{m2['w_up'][0]:.0f} m")
+
+
 def test_features():
     """A flight climbing 100 m per nm at a steady 100 m/s: h-dot = 100 x 100 / 1852 = 5.40 m/s."""
     paths = pd.DataFrame({"flight_id": "d", "u_nm": U, "x_nm": 0.0, "y_nm": U, "t": 30.0 * np.arange(len(U))})
@@ -141,7 +154,8 @@ def test_features():
 
 
 def main():
-    tests = [test_structure, test_optimiser, test_detection, test_horizontal, test_scoring, test_features]
+    tests = [test_structure, test_optimiser, test_detection, test_horizontal, test_scoring, test_refit_pieces,
+             test_features]
     failures = 0
     for t in tests:
         ok, detail = t()

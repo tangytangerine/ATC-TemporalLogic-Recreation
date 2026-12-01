@@ -12,11 +12,16 @@ things, and so does this script:
   parameters  The model is an upper and a lower bound around the centroid
               on each piece, chosen to minimise the paper's Eq. (3):
 
-                  f = tightness + eps + (1 / alpha N) * sum_i mu_i
+                  f = tightness - eps + (1 / alpha N) * sum_i mu_i
 
               tightness  cumulative distance between the bounds and the
                          centroid along the path
-              eps        the gap; it is a free variable in Eq. (3)
+              eps        the gap between normal and anomalous flights, to
+                         be maximised, hence -eps. The PDF text drops the
+                         minus sign; Jones et al. (2014), whose one-class
+                         SVM objective Eq. (3) adapts, write "- eps".
+                         With this tightness the optimum eps is 0: see
+                         fit_bounds
               mu_i       hinge loss, positive when flight i comes within
                          eps/2 of a bound or crosses it
               alpha      tightness-versus-slack trade-off
@@ -324,6 +329,13 @@ def fit_bounds(D, u, pieces, alpha, taper=False):
     smallest deviation on the piece, a wedge only by the points on the
     convex hull of its deviations. Every other row is implied by these, so
     the feasible set is the same, and a pattern of any size stays tractable.
+
+    The gap eps comes out 0 whenever the piece lengths add up to more than
+    1 nm, which they always do here. Widening every bound by delta / 2 and
+    raising eps by delta leaves every slack as it was, and costs delta x
+    (path length) in tightness against the delta that -eps gains. With a
+    tightness that is linear in the bounds, as the paper's is, eps is
+    therefore 0, or undetermined at exactly 1 nm.
     """
     N, M = D.shape
     pieces = np.asarray(pieces)
@@ -339,7 +351,7 @@ def fit_bounds(D, u, pieces, alpha, taper=False):
         m, dd = seg == k, u - u[pieces[k]]
         c[4 * k] = c[4 * k + 2] = du * m.sum()
         c[4 * k + 1] = c[4 * k + 3] = du * dd[m].sum()
-    c[e] = 1.0                               # + eps, as printed in Eq. (3)
+    c[e] = -1.0                              # - eps: the gap is maximised
     c[e + 1:] = 1.0 / (alpha * N)
 
     I, J = np.nonzero(np.isfinite(D))        # I ascending: a flight's entries are contiguous
@@ -433,9 +445,24 @@ def fit_model(u, S, alpha, pieces=None, taper=False, sample=0):
     return dict(u=u.tolist(), center=center.tolist(), w_up=w_up.tolist(), w_lo=w_lo.tolist(),
                 pieces=[float(u[min(j, len(u) - 1)]) for j in pieces], eps=eps, alpha=alpha,
                 n_flights=int(N), tightness=tight, hinge=hinge,
-                cost=tight + eps + hinge / (alpha * N),
+                cost=tight - eps + hinge / (alpha * N),
                 r=r.tolist(), at=[int(a) for a in at], anomalous=anomalous.tolist(),
                 r_hat=r_hat.tolist())
+
+
+def piece_indices(model) -> list:
+    """A model's breakpoints as grid indices into model["u"], as fit_model takes them.
+
+    The model stores each breakpoint as the u where its piece starts, and the
+    end of the last piece as the last u, but fit_model and cross_track take
+    the last index as one past the end. Rounding that last u gives the index
+    of the last point instead, which leaves that point outside every piece:
+    fit_bounds then counts it in the first piece.
+    """
+    u = np.asarray(model["u"])
+    step = float(np.mean(np.diff(u))) if len(u) > 1 else 1.0
+    idx = [int(round((p - u[0]) / step)) for p in model["pieces"][:-1]]
+    return idx + [len(u)]
 
 
 def pattern_models(pid, t: pd.DataFrame, grid, alpha, taper=False, sample=0):
