@@ -414,6 +414,27 @@ def robustness(D, w_up, w_lo):
     return r, at
 
 
+def excursions(D, w_up, w_lo):
+    """Anomaly occurrences of each flight: how many separate times it leaves its bounds.
+
+    The paper's Tables 1-3 count occurrences, "not in each flight ... multiple
+    times in a single feature": a flight that leaves the band, comes back and
+    leaves again counts twice, and so does one that crosses straight from
+    above the band to below it. A point is outside where its margin is below
+    -TOL, as for `anomalous`, so a flight has an occurrence exactly when it
+    is anomalous. Points where the flight has no data are skipped, not taken
+    as a return inside. D: (N, M) as in robustness(); returns (N,) ints.
+    """
+    D = np.atleast_2d(D)
+    with np.errstate(invalid="ignore"):
+        side = np.where(D - w_up > TOL, 1, 0) - np.where(D + w_lo < -TOL, 1, 0)   # +1 above, -1 below
+    out = np.zeros(len(D), int)
+    for i in range(len(D)):
+        s = side[i][np.isfinite(D[i])]
+        out[i] = int(np.count_nonzero((s != 0) & (s != np.r_[0, s[:-1]])))
+    return out
+
+
 def fit_model(u, S, alpha, pieces=None, taper=False, sample=0):
     """One pattern, one feature -> a model (plain dict, JSON-ready).
 
@@ -434,6 +455,7 @@ def fit_model(u, S, alpha, pieces=None, taper=False, sample=0):
         fit = D[np.sort(np.random.default_rng(0).choice(N, sample, replace=False))]
     w_up, w_lo, eps = fit_bounds(fit, u, pieces, alpha, taper)
     r, at = robustness(D, w_up, w_lo)
+    occurrences = excursions(D, w_up, w_lo)
     N = S.shape[0]
     du = float(np.mean(np.diff(u)))
     tight = float(((w_up + w_lo) * du).sum())
@@ -447,7 +469,7 @@ def fit_model(u, S, alpha, pieces=None, taper=False, sample=0):
                 n_flights=int(N), tightness=tight, hinge=hinge,
                 cost=tight - eps + hinge / (alpha * N),
                 r=r.tolist(), at=[int(a) for a in at], anomalous=anomalous.tolist(),
-                r_hat=r_hat.tolist())
+                occurrences=occurrences.tolist(), r_hat=r_hat.tolist())
 
 
 def piece_indices(model) -> list:
@@ -496,19 +518,33 @@ def pattern_models(pid, t: pd.DataFrame, grid, alpha, taper=False, sample=0):
     return models
 
 
+def _band(model, u, s):
+    """One flight's series against a model's band, at the flight's points on the model's
+    domain: (u, deviation from the centroid, upper offset, lower offset)."""
+    mu = np.asarray(model["u"])
+    ok = np.isfinite(s) & (u >= mu[0]) & (u <= mu[-1])
+    uu = u[ok]
+    return (uu, s[ok] - np.interp(uu, mu, model["center"]),
+            np.interp(uu, mu, model["w_up"]), np.interp(uu, mu, model["w_lo"]))
+
+
 def score(model, u, s):
     """Robustness of one flight's series against a model (for held-out flights).
 
     Returns (r, the u where the flight is closest to its bound).
     """
-    mu = np.asarray(model["u"])
-    ok = np.isfinite(s) & (u >= mu[0]) & (u <= mu[-1])
-    if not ok.any():
+    uu, dev, up, lo = _band(model, u, s)
+    if not len(uu):
         return np.nan, np.nan
-    uu, dev = u[ok], s[ok] - np.interp(u[ok], mu, model["center"])
-    margin = np.minimum(np.interp(uu, mu, model["w_up"]) - dev, dev + np.interp(uu, mu, model["w_lo"]))
+    margin = np.minimum(up - dev, dev + lo)
     j = int(np.argmin(margin))
     return float(margin[j]), float(uu[j])
+
+
+def occurrences(model, u, s) -> int:
+    """Anomaly occurrences of one flight's series against a model: see excursions()."""
+    uu, dev, up, lo = _band(model, u, s)
+    return int(excursions(dev, up, lo)[0]) if len(uu) else 0
 
 
 def describe(model, feature):
@@ -668,7 +704,7 @@ def main():
             for i, fid in enumerate(m["flight_ids"]):
                 rows.append(dict(flight_id=fid, pattern_id=pid, feature=f, unit=UNITS[f],
                                  robustness=m["r"][i], anomalous=bool(m["anomalous"][i]),
-                                 anomalousness=m["r_hat"][i],
+                                 occurrences=int(m["occurrences"][i]), anomalousness=m["r_hat"][i],
                                  tightest_at_u_nm=m["u"][m["at"][i]] if m["at"][i] >= 0 else np.nan))
             print(f"  {f:10s} {len(m['pieces']) - 1} piece(s), {sum(m['anomalous'])} of {n} anomalous: "
                   f"{m['statement']}")
@@ -679,7 +715,9 @@ def main():
     json.dump(library, open(os.path.join(args.out, "model_library.json"), "w"), indent=1)
     scores = pd.DataFrame(rows)
     scores.to_csv(os.path.join(args.out, "flight_scores.csv"), index=False)
-    # the paper's Tables 1-2: anomalies per 1000 flights, by airport, operation, feature
+    # the paper's Tables 1-2: anomalies per 1000 flights, by airport, operation, feature. The
+    # paper counts occurrences (a flight can count several times in one feature); the share of
+    # flights flagged is kept beside them
     meta = fc.set_index("flight_id")[["airport", "op"]]
     summ = []
     for (apt, op), g in scores.join(meta, on="flight_id").groupby(["airport", "op"]):
@@ -687,16 +725,20 @@ def main():
             s = g[g.feature == f]
             if len(s):
                 summ.append(dict(airport=apt, operation=op, feature=f, n_flights=len(s),
-                                 n_anomalies=int(s.anomalous.sum()),
-                                 per_1000=round(1000 * s.anomalous.mean(), 1)))
+                                 n_anomalies=int(s.occurrences.sum()),
+                                 per_1000=round(1000 * s.occurrences.sum() / len(s), 1),
+                                 n_flights_flagged=int(s.anomalous.sum()),
+                                 flagged_per_1000=round(1000 * s.anomalous.mean(), 1)))
     summary = pd.DataFrame(summ)
     summary.to_csv(os.path.join(args.out, "anomaly_summary.csv"), index=False)
-    print("\nanomalies per 1000 flights (flights in patterns):")
+    print("\nanomalies per 1000 flights (flights in patterns; occurrences, as the paper's tables count them):")
     print(summary.pivot(index="feature", columns=["airport", "operation"], values="per_1000").to_string())
+    print("\nflights flagged per 1000 (each flight once per feature):")
+    print(summary.pivot(index="feature", columns=["airport", "operation"], values="flagged_per_1000").to_string())
     print(f"\nmodels: {len(library)}; flights scored: {scores.flight_id.nunique()} of "
           f"{n_with_runway} with a runway ({100 * scores.flight_id.nunique() / n_with_runway:.0f}%), "
-          f"in {len(set(scores.pattern_id))} patterns; anomalies: {int(scores.anomalous.sum())} "
-          "(a flight can count once per feature)")
+          f"in {len(set(scores.pattern_id))} patterns; anomalies: {int(scores.occurrences.sum())} occurrences "
+          f"in {int(scores.anomalous.sum())} flagged flight-features")
     sizes = fc.groupby("pattern_id").size()
     small = sizes[sizes < args.min_flights]
     if len(small):

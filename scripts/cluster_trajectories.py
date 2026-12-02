@@ -340,15 +340,19 @@ def cluster_flights(D, usable, eps, min_samples):
 
 
 def bearing_stats(deg: np.ndarray):
-    """(circular mean, largest angular deviation from it) in degrees."""
+    """(circular mean, span) in degrees: the span is the full width of the
+    fan, from the bearing furthest anticlockwise of the mean to the one
+    furthest clockwise. It is what MAX_SPREAD_DEG caps. (It used to be the
+    largest deviation from the mean, half the width of a symmetric fan, so
+    patterns up to twice the cap passed it uncut.)"""
     if not len(deg):
         return np.nan, np.nan
     z = np.exp(np.radians(deg) * 1j).mean()
     if abs(z) < 0.1:                 # bearings spread all round: no mean
         return np.nan, np.nan
     mean = math.degrees(math.atan2(z.imag, z.real)) % 360.0
-    dev = np.abs((deg - mean + 180.0) % 360.0 - 180.0)
-    return mean, float(dev.max())
+    rel = (deg - mean + 180.0) % 360.0 - 180.0
+    return mean, float(rel.max() - rel.min())
 
 
 def _fans(b: np.ndarray, limit: float) -> list:
@@ -389,8 +393,8 @@ def split_wide(cluster: np.ndarray, bearing: np.ndarray, limit: float):
         m = np.flatnonzero(out == c)
         if len(m) < 2:
             continue
-        mean, spread = bearing_stats(bearing[m])
-        if np.isfinite(spread) and spread <= limit:
+        mean, span = bearing_stats(bearing[m])
+        if np.isfinite(span) and span <= limit:
             continue
         if not np.isfinite(mean):                  # no mean: measure from one of the flights
             mean = float(bearing[m[0]])

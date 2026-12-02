@@ -11,6 +11,8 @@ Checks each step of the base learner against an answer known in advance:
               for a scalar feature and for the horizontal corridor
   scoring     a model reproduces, flight by flight, the robustness it was
               learned with
+  occurrences anomalies counted as the paper's tables count them: separate
+              excursions outside the band, on series worked out by hand
 
 For a band of constant width the optimiser leaves out about floor(alpha N L)
 flights at the top and as many at the bottom (N flights, piece of length L
@@ -123,6 +125,34 @@ def test_scoring():
     return same, f"score() reproduces all {len(S)} training robustness values: {same}"
 
 
+def test_occurrences():
+    """Anomaly occurrences, as the paper's tables count them: separate excursions outside the band."""
+    w = np.ones(7)                                           # a band of +-1 around the centroid
+    cases = {                                                # deviation series -> occurrences, by hand
+        "inside": ([0, 0.5, -0.5, 1, -1, 0, 0], 0),          # on the bound is not outside
+        "out once": ([0, 2, 3, 2, 0, 0, 0], 1),
+        "out twice": ([0, 2, 0, 0, 2, 2, 0], 2),
+        "above, then straight below": ([0, 2, -2, 0, 0, 0, 0], 2),
+        "a gap in the data inside an excursion": ([0, 2, np.nan, 2, 0, 0, 0], 1),
+        "both ends": ([-3, 0, 0, 0, 0, 0, 1.5], 2),
+        "within TOL of the bound": ([0, 1 + 1e-9, 0, 0, 0, 0, 0], 0),
+    }
+    got = {k: int(lm.excursions(np.array(v, float), w, w)[0]) for k, (v, _) in cases.items()}
+    by_hand = all(got[k] == n for k, (_, n) in cases.items())
+    # on a learned model: a flight has occurrences exactly when it is anomalous, and scoring it again
+    # through occurrences() gives the same count
+    S = 1000 * (1 - np.exp(-U / 8)) + rng.normal(0, 30, (40, len(U)))
+    S[5] += np.where(((U >= 5) & (U <= 8)) | ((U >= 20) & (U <= 23)), 300.0, 0.0)   # out twice
+    m = lm.fit_model(U, S, 0.002)
+    occ = np.asarray(m["occurrences"])
+    same_flags = np.array_equal(occ > 0, np.asarray(m["anomalous"]))
+    rescored = all(lm.occurrences(m, U, s) == o for s, o in zip(S, occ))
+    ok = by_hand and same_flags and rescored and occ[5] == 2
+    return ok, (f"{sum(got[k] == n for k, (_, n) in cases.items())} of {len(cases)} hand-worked series right; "
+                f"occurrences > 0 exactly for anomalous flights: {same_flags}; occurrences() reproduces "
+                f"training counts: {rescored}; a flight out twice counts {occ[5]}")
+
+
 def test_refit_pieces():
     """Refitting a model on its own flights with its stored breakpoints, as a
     parameter update does, gives back the same band. A climb then a level-off,
@@ -154,7 +184,7 @@ def test_features():
 
 
 def main():
-    tests = [test_structure, test_optimiser, test_detection, test_horizontal, test_scoring, test_refit_pieces,
+    tests = [test_structure, test_optimiser, test_detection, test_horizontal, test_scoring, test_occurrences, test_refit_pieces,
              test_features]
     failures = 0
     for t in tests:

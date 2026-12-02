@@ -10,7 +10,8 @@ case whose answer is worked out in advance:
                 of the last two hours' traffic, which opening runways reach
                 within a few quarter hours and closing ones leave later;
                 the change is an event once it has held an hour. Worked
-                through by hand: 08:30 and 17:15 each day, nowhere else.
+                through by hand: 08:30 and 17:15 each day, nowhere else,
+                known an hour later (09:30 and 18:15), when that hour ends.
   nightly       the baseline's trigger times
   admission     which pattern a new flight joins, and which joins none
   cost          Q, the cost of a model on a set of flights, equals P on the
@@ -21,8 +22,10 @@ case whose answer is worked out in advance:
   dissimilarity the update types the thresholds give, how the thresholds
                 move, and what each update keeps and refits
   replay        a small synthetic archive with a runway change in the
-                middle, run end to end: triggers, a model set per
-                configuration, every flight scored
+                middle, run end to end: triggers when each change is
+                known, a model set per configuration, flights flown before
+                a change was known learned from under it, every flight
+                scored
 
 Usage: python tests/test_incremental.py
 """
@@ -72,20 +75,23 @@ def synthetic_config(airport="TEST"):
 
 def test_events():
     ev = il.configuration_events(synthetic_config(), "TEST")
-    times = [t.strftime("%d %H:%M") for t, _, _ in ev]
-    changes = [t.strftime("%d %H:%M") for t, b, _ in ev if b is not None]
+    changes = [t.strftime("%d %H:%M") for t, _, b, _ in ev if b is not None]
+    known = [k.strftime("%d %H:%M") for _, k, b, _ in ev if b is not None]
     want = [f"0{d} {h:02d}:{m:02d}" for d in (1, 2, 3) for h, m in ((8, 30), (17, 15))]
+    want_known = [f"0{d} {h:02d}:{m:02d}" for d in (1, 2, 3) for h, m in ((9, 30), (18, 15))]
     sets_ok = all(b == (("21R",), ("22L",)) and a == (("21R", "22L"), ("22L", "22R")) if t.hour == 8
                   else b == (("21R", "22L"), ("22L", "22R")) and a == (("21R",), ("22L",))
-                  for t, b, a in ev if b is not None)
+                  for t, _, b, a in ev if b is not None)
     first = ev[0]
     light = synthetic_config()
     for col in ("departure_runways", "n_departure", "arrival_runways", "n_arrival"):
         light[col] = "21R:1" if "runways" in col else 1
-    ok = (len(changes) == 6 and changes == want and sets_ok and first[1] is None
-          and first[2] == (("21R",), ("22L",)) and first[0] == pd.Timestamp("2025-01-01 00:15")
+    ok = (len(changes) == 6 and changes == want and known == want_known and sets_ok and first[2] is None
+          and first[3] == (("21R",), ("22L",)) and first[0] == pd.Timestamp("2025-01-01 00:15")
+          and first[1] == pd.Timestamp("2025-01-01 00:30")
           and il.configuration_events(light, "TEST") == [])
-    return ok, (f"6 changes, day 1 at {want[0]} and {want[1]} (runways opened at 08:00, closed at 16:00); "
+    return ok, (f"6 changes, day 1 at {want[0]} and {want[1]} (runways opened at 08:00, closed at 16:00), "
+                f"known at the end of the hour that confirms each ({want_known[0]}, {want_known[1]}); "
                 f"stray movements and quiet quarter hours ignored; too little traffic -> "
                 f"{len(il.configuration_events(light, 'TEST'))} configurations")
 
@@ -337,15 +343,30 @@ def test_replay():
         lib = json.load(open(os.path.join(o, "library_final.json")))
     one = sc.drop_duplicates("flight_id")
     firsts = up[up.action == "first model set for this configuration"]
+    # flights between the second change's beginning (13:00) and the trigger that makes it known (14:00):
+    # learned from under the configuration they flew under, the one of the flights after the trigger
+    w0 = int(pd.Timestamp("2025-01-06 13:00").timestamp())
+    gap = one[(one.gate_time >= w0) & (one.gate_time < w0 + 3600)]
+    after = one[(one.gate_time >= w0 + 3600) & (one.gate_time < w0 + 7200)]
+    labelled = (len(gap) == 6 and len(set(after.configuration)) == 1
+                and set(gap.configuration) == set(after.configuration))
     n_cfg = {m["configuration"] for m in lib}
     ok = (len(ev) == 2 and list(ev.kind) == ["configuration"] * 2
-          and ev.time_utc.str[11:16].tolist() == ["00:45", "13:00"]      # 45 min after 22L opens at 00:00,
-          and len(lib) == 2 and len(n_cfg) == 2 and len(firsts) == 1
-          and set(one.role) == {"pattern"} and len(sc) == 5 * len(one)
+          and ev.time_utc.str[11:16].tolist() == ["01:45", "14:00"]      # when the change is known: an hour
+          and ev.change_began_utc.str[11:16].tolist() == ["00:45", "13:00"]  # after it shows, 45 min after 22L opens
+          and len(lib) == 2 and len(n_cfg) == 2 and len(firsts) == 1 and labelled
+          # every flight scored, but those flown before the second change was known: they were judged in
+          # flight under 21L|22L, which had no model set until the trigger that made the change known
+          and set(one.role) == {"pattern", "no model for the configuration known in flight"}
+          and set(one.flight_id[one.role != "pattern"]) == set(gap.flight_id)
+          and (sc.role == "pattern").sum() == 5 * (one.role == "pattern").sum()
           and sc.anomalous.mean() < 0.03 and sc[sc.gate_time > int(ev.time.max())].on_arrival.all())
-    return ok, (f"{len(one)} flights, triggers at {ev.time_utc.str[5:16].tolist()}; {len(lib)} model sets for "
-                f"{len(n_cfg)} configurations, {len(firsts)} learned as a configuration's first; "
-                f"every flight scored ({set(one.role)}), {100 * sc.anomalous.mean():.1f}% of flight-features flagged"
+    return ok, (f"{len(one)} flights, triggers at {ev.time_utc.str[5:16].tolist()} for changes that began at "
+                f"{ev.change_began_utc.str[11:16].tolist()}; {len(lib)} model sets for "
+                f"{len(n_cfg)} configurations, {len(firsts)} learned as a configuration's first; flights flown "
+                f"before the change was known labelled with it: {labelled}; "
+                f"every flight scored but the {int((one.role != 'pattern').sum())} flown before it while no model "
+                f"was known, {100 * sc.anomalous.mean():.1f}% of flight-features flagged"
                 + ("" if ok else "\n" + out.getvalue()[-1500:]))
 
 

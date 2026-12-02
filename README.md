@@ -61,27 +61,40 @@ Six standalone scripts, each with cases whose answers are worked out by hand:
 
 ## What the archive gives
 
-- **Base learning:** 89,208 departures and arrivals with a runway, 367
-  patterns, 445 models over the 89 patterns of at least 100 flights, 69,770
-  flights scored. About 8 anomalies per 1,000 flights per feature at KDTW;
-  the paper's tables average 5.7 (departures) and 7.8 (arrivals).
-- **Incremental:** 249 runway-configuration triggers in 62 days. At the
-  last scoring there are 6.6 to 17.5 anomalies per 1,000 flights.
-  Departure horizontal anomalies are 8.2 against 9.6 for the nightly
-  baseline, so the paper's result (11.2 to 12.5 against 3.4 to 7.2) is not
-  reproduced. Of the KDTW flights replayed, 47% are scored and 37% end as
-  noise (15% in the base period). New flights must lie within the
-  clustering's eps of a pattern's flights to join it, and those that join
-  none form new patterns only if enough like them gather within 30
-  triggers.
-- **Caveat:** flags on *new* flights are unreliable (34 to 118 per 1,000),
-  and no flag has been checked against ground truth.
+Anomalies are counted as the paper's tables count them: occurrences, each
+separate excursion of a flight outside a model's bounds counting once, so
+a flight can count several times in one feature. The share of flights
+flagged (once per flight and feature) is reported beside them.
+
+- **Base learning:** 89,208 departures and arrivals with a runway, 375
+  patterns, 455 models over the 91 patterns of at least 100 flights, 69,769
+  flights scored. At KDTW, 9 to 14 anomalies per 1,000 flights per feature
+  (7 to 9 flights flagged per 1,000); the paper's tables average 5.7
+  (departures) and 7.8 (arrivals).
+- **Incremental:** 249 runway-configuration triggers in 62 days, each fired
+  when its change is known, an hour after it first shows. At the last
+  scoring there are 7.8 to 26.3 anomalies per 1,000 flights. Departure
+  horizontal anomalies are 9.2 against 11.8 for the nightly baseline, so
+  the paper's result (11.2 to 12.5 against 3.4 to 7.2) is not reproduced.
+  Of the KDTW flights replayed, 45% are scored and 37% end as noise (15% in
+  the base period). New flights must lie within the clustering's eps of a
+  pattern's flights to join it, and those that join none form new patterns
+  only if enough like them gather within 30 triggers. 1,345 flights flown
+  between a change's beginning and its trigger were judged in flight under
+  a configuration with no model, and are not scored.
+- **Caveat:** flags on *new* flights are unreliable (42 to 159 anomalies
+  per 1,000), and no flag has been checked against ground truth.
 
 ## Where it departs from the paper
 
 - **Data.** OpenSky ADS-B at 30 s for one airport, not 5-s radar plus the
   ASPM operations dataset for the New York metroplex. Runway configurations
-  are derived from the traffic.
+  are derived from the traffic, so a change is known only once it has held
+  for an hour, where ASPM reports it as it happens. The replay acts on
+  nothing it could not have known at the time: a trigger fires when its
+  change is known, a flight is judged in flight under the configuration
+  known then, and is learned from under the one it flew under once the
+  trigger has made that known.
 - **Chosen where the paper is silent.** The clustering distance and eps
   (0.2 nm departures, 0.3 nm arrivals), a 30-degree cap on a pattern's
   direction span, alpha = 0.0002 for every feature, and how each update
@@ -102,5 +115,5 @@ Six standalone scripts, each with cases whose answers are worked out by hand:
 ## Requirements
 
 16 GB of memory (the clustering stage peaks at 7.8 GB), several CPU cores,
-about 3 GB of disk, no GPU. On 16 cores, steps 2 to 5 take roughly 1.5, 15,
-2 and 5 minutes; step 1 has not been timed.
+about 3 GB of disk, no GPU. On 32 cores, steps 2 to 5 take roughly 1.5, 11,
+2 and 10-15 minutes; step 1 has not been timed.

@@ -119,6 +119,7 @@ def test_fans():
         (3, np.r_[100 + 10 * r.random(100), 180 + 10 * r.random(100)]),   # two beams 80 degrees apart
         (4, 350 + 20 * r.random(150)),                 # a fan across north (350 to 10)
         (5, 360 * r.random(400)),                      # all round: no mean direction
+        (6, 200 + 50 * r.random(300)),                 # 50 degrees: over the cap, though no flight is 30 off the mean
         (-1, 360 * r.random(50)),                      # noise
     ]
     cluster = np.concatenate([np.full(len(b), c) for c, b in groups])
@@ -137,9 +138,11 @@ def test_fans():
           and n_narrow == 1                                                # the narrow fan is left alone
           and len(set(new[cluster == 3])) == 2                             # the two beams part at the gap
           and len(set(new[cluster == 4])) == 1                             # across north is still one fan
+          and len(set(new[cluster == 6])) == 2                             # 50 degrees -> two fans
           and np.array_equal(ct.split_wide(cluster, bearing, 0.0), cluster))
-    return ok, (f"{len(sizes)} patterns from 5, widest fan {max(spreads):.1f} deg, 80-degree fan -> "
-                f"{len(set(new[cluster == 1]))} fans, two beams -> {len(set(new[cluster == 3]))}, "
+    return ok, (f"{len(sizes)} patterns from 6, widest fan {max(spreads):.1f} deg, 80-degree fan -> "
+                f"{len(set(new[cluster == 1]))} fans, 50-degree fan -> {len(set(new[cluster == 6]))}, "
+                f"two beams -> {len(set(new[cluster == 3]))}, "
                 f"fan across north kept whole: {len(set(new[cluster == 4])) == 1}, limit 0 changes nothing")
 
 

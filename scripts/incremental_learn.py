@@ -18,7 +18,15 @@ order doing the same.
                     whether a second runway shows), so a runway counts as in
                     use while it carries at least SHARE of the last two hours
                     of movements, and a change is an event once it has held
-                    for an hour. In the archive KDTW changes configuration 4.3
+                    for an hour. The trigger fires then, at the end of the
+                    quarter hour that confirms it, not when it began: ASPM
+                    reports a configuration as it happens, while this record
+                    knows a change only after the fact, and the replay acts
+                    on nothing it could not have known at the time. Flights
+                    flown since the change began are scored on arrival under
+                    the configuration known while they flew, and learned
+                    from under the one they flew under, which the trigger
+                    has just made known. In the archive KDTW changes configuration 4.3
                     times a day, the segments between changes lasting a
                     median of 3.2 hours. Time of day is not used: it matters
                     in the paper through the New York SOPs, and nothing
@@ -120,12 +128,18 @@ happens here beyond the rules above:
     learned from, and one wayward flight widens them (--alpha-scaling
     raises alpha instead, tight bounds at the price of flagging about 1 in
     N flights).
-  * a flight is scored when its segment ends, by the model set of its
-    configuration if the library has one (on arrival; an operating system
-    could do no better), and again by the set fitted at the trigger that
-    ends its wait. Flights recalled from memory for a later fit are not
-    scored again. The last scoring is what the paper's tables count,
-    models there being judged by the flights they were learned from.
+  * a flight is scored on arrival by the model set of the configuration
+    known while it flew, if the library has one, as the library stood
+    before the trigger that ends its segment (the models do not change
+    within a segment, so this is the set an operating system would have
+    used), and again by the set fitted at the trigger that ends its wait.
+    Flights recalled from memory for a later fit are not scored again. The
+    last scoring is what the paper's tables count, models there being
+    judged by the flights they were learned from.
+  * anomalies are counted as the paper's tables count them: occurrences,
+    each separate excursion of a flight outside a model's bounds counting
+    once (see learn_models.excursions()). The share of flights flagged is
+    reported beside them.
 
   --trigger daily updates the library every midnight and never looks at the
   operations data, so it knows no configurations: that is the paper's
@@ -149,7 +163,7 @@ Outputs: data/incremental/flight_scores.csv    every flight with a runway:
                                                   first structure updates
 
 Usage:
-    python scripts/incremental_learn.py                       # events; about 5 min
+    python scripts/incremental_learn.py                       # events; 10-15 min on 32 cores
     python scripts/incremental_learn.py --trigger daily --out data/incremental/daily
     python scripts/incremental_learn.py --airport KDTW --base-days 14
 """
@@ -188,7 +202,7 @@ LEVELS = ("parameter", "structure", "new")
 TAG = {"departure": "DEP", "arrival": "ARR"}
 SCORE_COLS = ["flight_id", "airport", "op", "runway", "gate_time", "configuration", "pattern_id", "role",
               "feature", "on_arrival", "model_version", "model_flights", "model_fitted_at", "robustness",
-              "anomalous",
+              "anomalous", "occurrences",
               "anomalousness", "tightest_at_u_nm", "scored_at"]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -233,13 +247,19 @@ def in_use(config: pd.DataFrame, airport: str, window: int = WINDOW_BINS, share:
 
 def configuration_events(config: pd.DataFrame, airport: str, window: int = WINDOW_BINS,
                          share: float = SHARE, min_ops: int = MIN_OPS, confirm: int = CONFIRM_BINS) -> list:
-    """(time, before, after) of every confirmed configuration change, over the whole record.
+    """(began, known, before, after) of every confirmed configuration change, over the whole record.
 
     A configuration is (departure runways, arrival runways), tuples of names.
-    Quarter hours with too little traffic to tell leave it standing. The
-    first entry only sets the configuration in force; its `before` is None.
+    Quarter hours with too little traffic to tell leave it standing. `began`
+    is the start of the first quarter hour that showed the new configuration;
+    `known` is the end of the quarter hour that confirmed it, `confirm`
+    quarter hours later: the first moment the traffic record holds the
+    change, and so when a system watching it could act on it. The first
+    entry only sets the configuration in force; its `before` is None, and it
+    is known at the end of its quarter hour.
     """
     bins, use, names = in_use(config, airport, window, share, min_ops)
+    q = pd.Timedelta("15min")
     current = candidate = None
     run = 0
     out = []
@@ -251,7 +271,7 @@ def configuration_events(config: pd.DataFrame, airport: str, window: int = WINDO
         state = (d, a)
         if current is None:
             current = state
-            out.append((bins[i], None, state))
+            out.append((bins[i], bins[i] + q, None, state))
             continue
         if state == current:
             candidate, run = None, 0
@@ -259,7 +279,7 @@ def configuration_events(config: pd.DataFrame, airport: str, window: int = WINDO
         run = run + 1 if state == candidate else 1
         candidate = state
         if run >= confirm:
-            out.append((bins[i] - (confirm - 1) * pd.Timedelta("15min"), current, state))
+            out.append((bins[i] - (confirm - 1) * q, bins[i] + q, current, state))
             current, candidate, run = state, None, 0
     return out
 
@@ -545,7 +565,8 @@ def score_rows(pat, ms, cfg, tab, P, on_arrival, when, gate):
                 gate_time=int(gate[ids[i]]), configuration=cfg, pattern_id=pat.id, role="pattern",
                 feature=f, on_arrival=on_arrival, model_version=ms.version, model_flights=ms.n_learned,
                 model_fitted_at=ms.fitted_at, robustness=r, anomalous=bad,
-                anomalousness=r_hat, tightest_at_u_nm=u_at, scored_at=when))
+                occurrences=lm.occurrences(m, mu, s), anomalousness=r_hat, tightest_at_u_nm=u_at,
+                scored_at=when))
     return out
 
 
@@ -554,7 +575,7 @@ def blank_row(fid, airport, op, runway, gate, cfg, reason):
     return dict(flight_id=fid, airport=airport, op=op, runway=runway, gate_time=int(gate[fid]),
                 configuration=cfg, pattern_id="", role=reason, feature="", on_arrival=True,
                 model_version=0, model_flights=0, model_fitted_at=0, robustness=np.nan, anomalous=False,
-                anomalousness=0.0, tightest_at_u_nm=np.nan, scored_at=0)
+                occurrences=0, anomalousness=0.0, tightest_at_u_nm=np.nan, scored_at=0)
 
 
 # ---------------------------------------------------------------- figures
@@ -835,15 +856,20 @@ def replay(airport, flights, args, trig, scores, updates, events, figures):
     """Base learning on the batch before the replay starts, then segment by segment.
 
     trig holds the start, the stop, the trigger times in between, the
-    configuration in force over each segment (trig["cfg"]) and of every
-    flight of the batch (trig["cfg_at"]). A segment runs from one trigger
-    to the next, under one configuration. In it every flight joins the
-    nearest pattern of its runway group and waits, under its
-    configuration, for the next update of that configuration's model set;
-    at the end trigger every set with enough waiting flights is evaluated
-    and updated, a configuration's first waiting flights become its model
-    set, and the segment's flights that joined no pattern may form one.
-    Returns (patterns, groups): the library at the end.
+    configuration known to be in force over each segment (trig["cfg"]) and
+    the configuration every flight flew under (trig["cfg_at"]). A segment
+    runs from one trigger to the next. Every flight of it joins the nearest
+    pattern of its runway group and is scored on arrival, both under the
+    segment's configuration, the one known while it flew. It then waits,
+    under the configuration it flew under, for the next update of that
+    configuration's model set. The two differ only for the flights between
+    a change's beginning and the trigger that confirms it, and by then the
+    change is known: a change confirmed at the end of this segment began no
+    earlier than the start of it. At the end trigger every set with enough
+    waiting flights is evaluated and updated, a configuration's first
+    waiting flights become its model set, and the segment's flights that
+    joined no pattern may form one. Returns (patterns, groups): the library
+    at the end.
     """
     all_rows = flights.airport_flights(airport)
     start, times, stop = trig["start"], trig["times"], trig["stop"]
@@ -866,10 +892,11 @@ def replay(airport, flights, args, trig, scores, updates, events, figures):
     del base_sets
     cuts = [start] + list(times) + [stop]
     for i, (a, b) in enumerate(zip(cuts[:-1], cuts[1:])):
-        cfg = trig["cfg"][i]                      # in force over [a, b); None when configurations are not used
+        cfg = trig["cfg"][i]                      # known over [a, b); None when configurations are not used
         rows = all_rows[(all_rows.gate_time >= a) & (all_rows.gate_time < b)]
         tab, P, usable = flights.paths(rows)
         fid = rows.flight_id.to_numpy()
+        flew = np.array([trig["cfg_at"](f) for f in fid], dtype=object)   # what each flew under: known at b
         n = len(rows)
         # 1. every flight joins the nearest pattern of its runway group
         pid_of = {}
@@ -878,15 +905,28 @@ def replay(airport, flights, args, trig, scores, updates, events, figures):
             cands = [p for p in cands if p.sets]
             which = assign(P[idx], op, cands, [p.admission(cfg) for p in cands])
             pid_of.update({fid[j]: cands[c].id for j, c in zip(idx, which) if c >= 0})
-        # 2. ... and waits there, under its configuration, for that set's next update
+        # 2. ... is scored on arrival by the model set of the configuration known while it flew, if the
+        # library has one (before this trigger's updates: they draw on flights after it) ...
         for pid in sorted(set(pid_of.values())):
-            m = np.flatnonzero(np.array([pid_of.get(f) == pid for f in fid]))
-            patterns[pid].absorb(cfg, rows_of(tab, fid[m]), P[m])
-        # 3. the trigger that ends this segment
+            pat = patterns[pid]
+            ms = pat.sets.get(cfg)
+            mine = np.flatnonzero([pid_of.get(f) == pid for f in fid])
+            for k, mm in split_by(flew[mine]).items():
+                m = mine[mm]
+                if ms is not None:
+                    scores.update(score_rows(pat, ms, k, rows_of(tab, fid[m]), P[m], True, b, flights.gate))
+                else:                 # flown before its change was known, the one then known may have none
+                    why = ("waiting for a model of its configuration" if k == cfg
+                           else "no model for the configuration known in flight")
+                    for j in m:
+                        scores[fid[j]] = [blank_row(fid[j], airport, pat.op, pat.runway, flights.gate, k, why)]
+                # 3. ... and waits, under the configuration it flew under, for that set's next update
+                pat.absorb(k, rows_of(tab, fid[m]), P[m])
+        # 4. the trigger that ends this segment
         done = set()
         if i < len(times):
             when, counts = b, dict(parameter=0, structure=0, new=0, first=0)
-            # 3a. model sets with enough waiting flights: a first set, or the dissimilarity and its update
+            # 4a. model sets with enough waiting flights: a first set, or the dissimilarity and its update
             for pid in list(patterns):
                 pat = patterns.get(pid)
                 if pat is None:
@@ -945,12 +985,11 @@ def replay(airport, flights, args, trig, scores, updates, events, figures):
                     done.update(tab_b.flight_id.unique())
                     if show is not None and len(figures) < args.plot:
                         figures.append((pid, before, ms, k, tab_b, P_b, show))
-            # 3b. flights that joined no pattern wait, runway group by runway group, to form one of their own
+            # 4b. flights that joined no pattern wait, runway group by runway group, to form one of their own
             free = [j for j in range(n) if usable[j] and fid[j] not in pid_of and fid[j] not in done]
             for (op, runway), idx in rows.iloc[free].groupby(["op", "runway"]).indices.items():
                 idx = np.array(free)[idx]
-                to_pool(pending, (airport, op, runway), rows_of(tab, fid[idx]), P[idx],
-                        np.full(len(idx), cfg, dtype=object))
+                to_pool(pending, (airport, op, runway), rows_of(tab, fid[idx]), P[idx], flew[idx])
             for key, pool in list(pending.items()):
                 op, runway = key[1], key[2]
                 joined = {}
@@ -978,28 +1017,18 @@ def replay(airport, flights, args, trig, scores, updates, events, figures):
                                         tried_at=int(stay.sum()))
                 else:
                     del pending[key]                  # the rest have waited long enough: they are noise
-        # 4. the rest of the segment: scored on arrival if its configuration has a model set, else left waiting
-        for pid in sorted(set(pid_of.values())):
-            pat = patterns[pid]
-            ms = pat.sets.get(cfg)
-            m = [j for j in range(n) if pid_of.get(fid[j]) == pid and fid[j] not in done]
-            if not m:
-                continue
-            if ms is not None:
-                scores.update(score_rows(pat, ms, cfg, rows_of(tab, fid[m]), P[m], True, b, flights.gate))
-            else:
-                for j in m:
-                    scores[fid[j]] = [blank_row(fid[j], airport, pat.op, pat.runway, flights.gate, cfg,
-                                                "waiting for a model of its configuration")]
         for j in range(n):
             if fid[j] not in scores:
                 why = "short" if not usable[j] else "noise"
                 scores[fid[j]] = [blank_row(fid[j], airport, rows.op.iloc[j], rows.runway.iloc[j],
-                                            flights.gate, cfg, why)]
+                                            flights.gate, flew[j], why)]
         if i < len(times):
             info = trig["info"][i]
+            began = info.get("began")
             events.append(dict(airport=airport, time=when,
                                time_utc=pd.Timestamp(when, unit="s").strftime("%Y-%m-%d %H:%M"),
+                               change_began_utc=(pd.Timestamp(began, unit="s").strftime("%Y-%m-%d %H:%M")
+                                                 if began is not None else ""),
                                kind=trig["kinds"][i],
                                depart_before=info.get("depart_before", ""), depart_after=info.get("depart_after", ""),
                                land_before=info.get("land_before", ""), land_after=info.get("land_after", ""),
@@ -1019,8 +1048,14 @@ def replay(airport, flights, args, trig, scores, updates, events, figures):
 def find_triggers(config, airport, args, start, stop) -> dict:
     """The replay's triggers between start and stop: their times, kinds and what changed.
 
-    With --trigger events it also returns the record of runway
-    configurations, to date each flight with the one in force when it flew.
+    A trigger fires when its change is known (see configuration_events()),
+    not when the change began: the replay acts only on what the traffic
+    record held at the time. With --trigger events it also returns two
+    records of runway configurations: `timeline`, by when each began, to
+    label every flight with the configuration it flew under (a label a
+    flight gets only once its change is known, at the trigger that ends its
+    segment), and `known`, by when each was known, for the configuration a
+    flight is judged under while it flies.
     """
     if args.trigger == "events":
         record = configuration_events(config, airport, args.window, args.share, args.min_ops, args.confirm)
@@ -1028,20 +1063,21 @@ def find_triggers(config, airport, args, start, stop) -> dict:
         def label(state):
             return f"{'|'.join(state[0])} / {'|'.join(state[1])}"          # departure runways / arrival runways
 
-        timeline = None if not record else (
-            np.array([int(t.timestamp()) for t, _, _ in record]), [label(after) for _, _, after in record])
-        ev = [(int(t.timestamp()), before, after) for t, before, after in record
-              if before is not None and start < int(t.timestamp()) < stop]
-        return dict(times=[t for t, _, _ in ev], kinds=["configuration"] * len(ev),
-                    info=[dict(depart_before="|".join(b[0]), depart_after="|".join(a[0]),
-                               land_before="|".join(b[1]), land_after="|".join(a[1])) for _, b, a in ev],
-                    timeline=timeline)
+        labels = [label(after) for _, _, _, after in record]
+        timeline = None if not record else (np.array([int(b.timestamp()) for b, _, _, _ in record]), labels)
+        known = None if not record else (np.array([int(k.timestamp()) for _, k, _, _ in record]), labels)
+        ev = [(int(k.timestamp()), int(b.timestamp()), before, after) for b, k, before, after in record
+              if before is not None and start < int(k.timestamp()) < stop]
+        return dict(times=[k for k, _, _, _ in ev], kinds=["configuration"] * len(ev),
+                    info=[dict(began=bg, depart_before="|".join(b[0]), depart_after="|".join(a[0]),
+                               land_before="|".join(b[1]), land_after="|".join(a[1])) for _, bg, b, a in ev],
+                    timeline=timeline, known=known)
     if args.trigger == "daily":
         first = pd.Timestamp(start, unit="s").ceil("D") + pd.Timedelta(hours=args.daily_utc_hour)
         ts = [int(t.timestamp()) for t in pd.date_range(first, pd.Timestamp(stop, unit="s"), freq="D")]
         ts = [t for t in ts if start < t < stop]
-        return dict(times=ts, kinds=["daily"] * len(ts), info=[{}] * len(ts), timeline=None)
-    return dict(times=[], kinds=[], info=[], timeline=None)
+        return dict(times=ts, kinds=["daily"] * len(ts), info=[{}] * len(ts), timeline=None, known=None)
+    return dict(times=[], kinds=[], info=[], timeline=None, known=None)
 
 
 def in_force(timeline, times) -> list:
@@ -1074,21 +1110,27 @@ def write_outputs(args, start, scores, updates, events, figures, library):
         ev = pd.DataFrame(columns=["airport", "time", "time_utc", "kind"])
     ev.to_csv(os.path.join(args.out, "events.csv"), index=False)
 
-    # the paper's Tables 1-3: anomalies per 1000 flights, by operation and feature
+    # the paper's Tables 1-3: anomalies per 1000 flights, by operation and feature. Anomalies are
+    # occurrences, as the paper counts them (a flight can count several times in one feature); the
+    # share of flights flagged is kept beside them
     scored = sc[sc.role == "pattern"]
     summ = []
     for (apt, op, period), g in scored.groupby(["airport", "op", "period"]):
         for f in lm.FEATURES:
             s = g[g.feature == f]
             if len(s):
-                arrived = s.anomalous & s.on_arrival
+                n_arr = int(s.on_arrival.sum())
+                occ_arr = int(s.occurrences[s.on_arrival].sum())
                 summ.append(dict(airport=apt, operation=op, period=period, feature=f, n_flights=len(s),
-                                 n_anomalies=int(s.anomalous.sum()), per_1000=round(1000 * s.anomalous.mean(), 1),
-                                 n_on_arrival=int(s.on_arrival.sum()), n_anomalies_on_arrival=int(arrived.sum()),
-                                 per_1000_on_arrival=round(1000 * arrived.sum() / max(int(s.on_arrival.sum()), 1), 1)))
+                                 n_anomalies=int(s.occurrences.sum()),
+                                 per_1000=round(1000 * s.occurrences.sum() / len(s), 1),
+                                 n_flights_flagged=int(s.anomalous.sum()),
+                                 flagged_per_1000=round(1000 * s.anomalous.mean(), 1),
+                                 n_on_arrival=n_arr, n_anomalies_on_arrival=occ_arr,
+                                 per_1000_on_arrival=round(1000 * occ_arr / max(n_arr, 1), 1)))
     summary = pd.DataFrame(summ, columns=["airport", "operation", "period", "feature", "n_flights",
-                                          "n_anomalies", "per_1000", "n_on_arrival",
-                                          "n_anomalies_on_arrival", "per_1000_on_arrival"])
+                                          "n_anomalies", "per_1000", "n_flights_flagged", "flagged_per_1000",
+                                          "n_on_arrival", "n_anomalies_on_arrival", "per_1000_on_arrival"])
     summary.to_csv(os.path.join(args.out, "anomaly_summary.csv"), index=False)
 
     lib = [dict(pattern_id=p.id, airport=p.airport, op=p.op, runway=p.runway, configuration=k, version=ms.version,
@@ -1113,12 +1155,16 @@ def write_outputs(args, start, scores, updates, events, figures, library):
     if len(ev):
         print(f"\ntriggers: {len(ev)}; segment length in hours: median {ev.hours.median():.1f}, "
               f"shortest {ev.hours.min():.2f}, longest {ev.hours.max():.1f}")
-    print("\nanomalies per 1000 flights, flights replayed after the base period, at their last scoring "
-          "(models learned from the flights they judge, as the paper's tables do):")
+    print("\nanomalies (occurrences, as the paper counts them) per 1000 flights, flights replayed after the "
+          "base period, at their last scoring (models learned from the flights they judge, as the paper's "
+          "tables do):")
     s = summary[summary.period == "incremental"]
     if len(s):
         print(s.pivot(index="feature", columns=["airport", "operation"], values="per_1000").to_string())
-        print("\non arrival (scored by models not learned from them), per 1000 flights scored on arrival:")
+        print("\nflights flagged per 1000 (each flight once per feature), at their last scoring:")
+        print(s.pivot(index="feature", columns=["airport", "operation"], values="flagged_per_1000").to_string())
+        print("\non arrival (scored by models not learned from them), occurrences per 1000 flights scored on "
+              "arrival:")
         print(s.pivot(index="feature", columns=["airport", "operation"], values="per_1000_on_arrival").to_string())
     else:
         print("  none: no flight was scored after the base period")
@@ -1209,7 +1255,7 @@ def main():
         stop = min(last, int(rows.gate_time.max()) + 1)
         trig = find_triggers(config, airport, args, start, stop)
         trig.update(start=start, stop=stop)
-        trig["cfg"] = in_force(trig["timeline"], [start] + trig["times"])
+        trig["cfg"] = in_force(trig["known"], [start] + trig["times"])     # known while each segment is flown
         trig["cfg_at"] = dict(zip(rows.flight_id, in_force(trig["timeline"], rows.gate_time.to_numpy()))).get
         print(f"{airport}: {int((rows.gate_time < start).sum())} flights in the batch, "
               f"{int((rows.gate_time >= start).sum())} to replay, {len(trig['times'])} triggers"
