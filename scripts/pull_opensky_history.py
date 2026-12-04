@@ -18,6 +18,16 @@ one step, and hours whose file exists are skipped (--force fetches them
 again). An interrupted pull therefore resumes where it stopped, and a file
 never holds half an hour.
 
+What is asked for: by default the whole box (DTW_BOUNDS) at every altitude.
+--bounds narrows the box and --max-altitude-m keeps only the vectors at or
+below an altitude, say the last miles of each approach and the first of
+each departure, at a fraction of the rows. Both are part of the query, so
+an hour is still one query, the cache holds nothing for them until they
+have been run once, and an hour counts as done when its file exists
+whatever query wrote it: a pull with other bounds or another cap needs its
+own --out directory (--force would replace the default's files with them).
+--min-interval is not part of the query; it thins what came back.
+
 Access and credentials, needed only when pulling (not for --dry-run):
   * Historical data needs approval: My OpenSky -> Request Data Access.
   * pyopensky reads its credentials when it is imported, from
@@ -31,6 +41,8 @@ Access and credentials, needed only when pulling (not for --dry-run):
 Usage:
     .venv/bin/python scripts/pull_opensky_history.py --start 2025-09-01 --stop 2025-09-02 --dry-run
     .venv/bin/python scripts/pull_opensky_history.py --start 2025-09-01 --stop 2025-10-01
+    .venv/bin/python scripts/pull_opensky_history.py --start 2025-09-01 --stop 2025-10-01 \
+        --bounds 42.0458,-83.5784,42.3792,-83.1284 --max-altitude-m 900 --min-interval 0 --out data/final_phase
 """
 import argparse
 import os
@@ -42,6 +54,7 @@ import pandas as pd
 
 # Same box as pull_opensky_live.py, in the same order.
 DTW_BOUNDS = (41.2, -84.6, 43.2, -82.1)  # (lamin, lomin, lamax, lomax)
+DTW_BOUNDS_TEXT = ",".join(str(v) for v in DTW_BOUNDS)   # the same box, as --bounds writes it
 
 # Columns of the archive's state_vectors_data4 that the pipeline uses. Not
 # taken: serials (one receiver list per vector), alert and hour.
@@ -91,6 +104,18 @@ def windows(start: str, stop: str) -> list:
                          "'2025-09-01' or '2025-09-01 06:00'")
     hours = int((last - first).total_seconds()) // 3600
     return [(first + timedelta(hours=i), first + timedelta(hours=i + 1)) for i in range(hours)]
+
+
+def parse_bounds(text: str) -> tuple:
+    """The box --bounds gives, 'lamin,lomin,lamax,lomax', as (lamin, lomin, lamax, lomax)."""
+    try:
+        lamin, lomin, lamax, lomax = (float(v) for v in text.split(","))
+    except ValueError:                                     # fewer, more, or not numbers
+        raise ValueError(f"--bounds wants four numbers, south,west,north,east edges in degrees; {text!r} is not") \
+            from None
+    if not (-90 <= lamin < lamax <= 90 and -180 <= lomin < lomax <= 180):
+        raise ValueError("--bounds needs -90 <= lamin < lamax <= 90 and -180 <= lomin < lomax <= 180")
+    return (lamin, lomin, lamax, lomax)
 
 
 def to_epoch(times: pd.Series) -> pd.Series:
@@ -145,13 +170,23 @@ def no_vectors() -> pd.DataFrame:
     return pd.DataFrame({col: pd.Series(dtype=dtype) for col, dtype in LIVE_DTYPES.items()})
 
 
-def fetch_hour(trino, start: datetime, stop: datetime) -> pd.DataFrame:
-    """One hour of the box from the archive, in the live feed's schema."""
+def fetch_hour(trino, start: datetime, stop: datetime, bounds: tuple = DTW_BOUNDS, max_alt_m: float = None) -> pd.DataFrame:
+    """One hour of the box from the archive, in the live feed's schema.
+
+    bounds: (lamin, lomin, lamax, lomax). With max_alt_m, only the vectors at
+    or below that many metres: by barometric or geometric altitude, whichever
+    is reported, and those reported on the ground, which carry no altitude.
+    """
     from pyopensky.schema import StateVectorsData4
-    lamin, lomin, lamax, lomax = DTW_BOUNDS
+    from sqlalchemy import or_                                 # only a query needs it; a Python without pyopensky may lack it too
+    lamin, lomin, lamax, lomax = bounds
+    conditions = [StateVectorsData4.time - StateVectorsData4.lastcontact <= STALE_S]
+    if max_alt_m is not None:
+        conditions.append(or_(StateVectorsData4.baroaltitude <= max_alt_m, StateVectorsData4.geoaltitude <= max_alt_m,
+                              StateVectorsData4.onground))
     raw = trino.history(
         int(start.timestamp()), int(stop.timestamp()),      # epoch seconds: no timezone to misread
-        StateVectorsData4.time - StateVectorsData4.lastcontact <= STALE_S,
+        *conditions,                                         # pyopensky joins them all with AND
         bounds=(lomin, lamin, lomax, lamax),                # pyopensky wants west, south, east, north
         selected_columns=ARCHIVE_COLUMNS,
         compress=True,                                       # smaller cache files
@@ -165,19 +200,20 @@ def hour_path(out_dir: str, start: datetime) -> str:
     return os.path.join(out_dir, f"dtw_hist_{start:%Y%m%d_%H}.parquet")
 
 
-def pull(trino, plan, min_interval: float) -> int:
+def pull(trino, plan, min_interval: float, bounds: tuple = DTW_BOUNDS, max_alt_m: float = None) -> int:
     """Fetch every hour of the plan that is not done. Returns how many.
 
     plan: (start, stop, path, done) per hour, from make_plan(). The first
     hour that fails stops the pull: hours finished before it are kept, and
-    re-running the same command carries on from there.
+    re-running the same command carries on from there. bounds and max_alt_m
+    go to fetch_hour().
     """
     fetched = 0
     for start, stop, path, done in plan:
         if done:
             continue
         try:
-            vectors = fetch_hour(trino, start, stop)
+            vectors = fetch_hour(trino, start, stop, bounds, max_alt_m)
         except Exception as e:                               # whatever the library raises: say where it stopped
             sys.exit(f"stopped at {start:%Y-%m-%d %H:%M}Z after {fetched} hour(s): "
                      f"{type(e).__name__}: {e}\nRe-run the same command to continue; "
@@ -209,6 +245,12 @@ def main():
     ap.add_argument("--min-interval", type=float, default=30.0,
                     help="keep at most one state vector per aircraft every N seconds (default %(default)s, "
                          "the spacing the pipeline was built on; 0 keeps every vector)")
+    ap.add_argument("--bounds", default=DTW_BOUNDS_TEXT,
+                    help="the box to fetch, its south,west,north,east edges in degrees: lamin,lomin,lamax,lomax "
+                         "(default %(default)s, the Detroit-Windsor box)")
+    ap.add_argument("--max-altitude-m", type=float, default=None,
+                    help="keep only the vectors at or below this many metres, by barometric or geometric altitude, "
+                         "and those reported on the ground (default: every altitude)")
     ap.add_argument("--out", default=OUT_DIR, help="directory for the hourly files")
     ap.add_argument("--force", action="store_true", help="fetch hours whose file already exists, replacing it")
     ap.add_argument("--dry-run", action="store_true",
@@ -217,13 +259,18 @@ def main():
 
     try:
         hours = windows(args.start, args.stop)
+        bounds = parse_bounds(args.bounds)
     except ValueError as e:
         sys.exit(str(e))
+    if args.max_altitude_m is not None and args.max_altitude_m < 0:
+        sys.exit("--max-altitude-m must not be negative")
     plan = make_plan(hours, args.out, args.force)
     done = sum(p[3] for p in plan)
     print(f"{len(hours)} hour(s) of UTC time, {hours[0][0]:%Y-%m-%d %H:%M}Z to {hours[-1][1]:%Y-%m-%d %H:%M}Z, "
           f"one query each")
-    print(f"box: latitude {DTW_BOUNDS[0]} to {DTW_BOUNDS[2]}, longitude {DTW_BOUNDS[1]} to {DTW_BOUNDS[3]}")
+    print(f"box: latitude {bounds[0]} to {bounds[2]}, longitude {bounds[1]} to {bounds[3]}")
+    if args.max_altitude_m is not None:
+        print(f"altitude: at or below {args.max_altitude_m:g} m, or on the ground")
     print(f"files: {args.out}/dtw_hist_<date>_<hour>.parquet")
     if args.dry_run:
         print(f"dry run: nothing is fetched. {done} of {len(hours)} hour(s) already have a file.")
@@ -237,7 +284,7 @@ def main():
     from pyopensky.trino import Trino
     os.makedirs(args.out, exist_ok=True)
     print(f"{done} hour(s) already have a file and are skipped; fetching {len(hours) - done}.")
-    pull(Trino(), plan, args.min_interval)
+    pull(Trino(), plan, args.min_interval, bounds, args.max_altitude_m)
 
 
 if __name__ == "__main__":

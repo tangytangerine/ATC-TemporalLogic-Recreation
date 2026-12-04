@@ -25,15 +25,60 @@ OpenSky aircraft states over Detroit–Windsor (KDTW and four smaller
 airports), either source:
 
 - **Historical archive** (three months, Aug–Oct 2025, one file per UTC hour
-  under `data/archive/`). Needs an OpenSky account with historical access.
-
-      .venv/bin/python scripts/pull_opensky_history.py --start 2025-08-01 --stop 2025-11-01 --dry-run
-      .venv/bin/python scripts/pull_opensky_history.py --start 2025-08-01 --stop 2025-11-01
+  under `data/archive/`). Needs an OpenSky account with historical access;
+  see "Pulling the archive" below.
 
 - **Live feed** (only the last hour, polled every 30 s, under `data/live/`).
 
       export OPENSKY_CLIENT_ID=... OPENSKY_CLIENT_SECRET=...
       .venv/bin/python scripts/pull_opensky_live.py
+
+### Pulling the archive
+
+`scripts/pull_opensky_history.py` fetches OpenSky's archived state vectors,
+one UTC hour per query, and writes one file per hour,
+`dtw_hist_<date>_<hour>.parquet`, in the live feed's columns, so the
+pipeline reads either source. An hour's file appears only once that hour
+is complete, and an hour whose file exists is skipped, so an interrupted
+pull resumes where it stopped.
+
+| Flag | Use | Default |
+|---|---|---|
+| `--start`, `--stop` | The hours to fetch, UTC. A date alone means midnight; a date with an hour must fall on a whole hour. `--stop` is exclusive and must be later. | required |
+| `--bounds` | The box to fetch, as `lamin,lomin,lamax,lomax`: south, west, north and east edges in degrees. | `41.2,-84.6,43.2,-82.1` |
+| `--max-altitude-m` | Keep only the vectors at or below this many metres, by barometric or geometric altitude, and those reported on the ground. | every altitude |
+| `--min-interval` | Keep at most one state vector per aircraft every N seconds. `0` keeps every vector. | `30` |
+| `--out` | Directory for the hourly files. | `data/archive` |
+| `--force` | Fetch hours whose file already exists, replacing the file. | off |
+| `--dry-run` | Show what would be fetched; fetch nothing, write nothing, do not even load pyopensky. | off |
+
+    # what would be fetched
+    .venv/bin/python scripts/pull_opensky_history.py --start 2025-08-01 --stop 2025-11-01 --dry-run
+    # the three months the pipeline was built on
+    .venv/bin/python scripts/pull_opensky_history.py --start 2025-08-01 --stop 2025-11-01
+    # 10 nm about KDTW, at or below 900 m, every vector, in a directory of its own
+    .venv/bin/python scripts/pull_opensky_history.py --start 2025-11-01 --stop 2026-03-01 \
+        --bounds 42.0458,-83.5784,42.3792,-83.1284 --max-altitude-m 900 --min-interval 0 \
+        --out data/final_phase
+
+- **Queries.** Every hour is one query, whatever the flags. OpenSky allows
+  each user two running queries and two queued, and asks for a query to be
+  split if it runs over five minutes; the script sends one hour at a time,
+  one after another.
+- **Resuming.** An hour is skipped when its file exists, whatever query
+  wrote it. A pull with another box or cap needs its own `--out`; with
+  `--force` on `data/archive` it would replace the pipeline's files.
+- **Cache.** pyopensky keeps every query result under `~/.cache/opensky`
+  for 90 days. `--min-interval` thins what came back, so the same hours at
+  another spacing cost no query; another box or cap is another query.
+- **Credentials.** Needed only to pull, not for `--dry-run`. Historical
+  access needs OpenSky's approval (My OpenSky, Request Data Access);
+  pyopensky reads the account from `~/.config/pyopensky/settings.conf` or
+  from `OPENSKY_USERNAME` and `OPENSKY_PASSWORD`.
+- **Another box is another product.** Step 1 can read it
+  (`--in data/final_phase --out data/trajs_final`), but steps 3 to 5 compare
+  each flight's path over at least 20 nm, which a small box does not give
+  them.
 
 ## Pipeline
 

@@ -5,16 +5,18 @@ A stand-in archive hands the script the rows OpenSky's would, in the
 archive's own columns, and the tests check what the script makes of them:
 
   hours      which hours it plans to fetch, and which ranges it refuses
+  bounds     the box --bounds gives, and the boxes it refuses
   schema     its files match the live feed's: columns, order, types, values
   thinning   one vector per aircraft every N seconds, whatever the spacing
   resuming   finished hours are skipped; a failed pull stops cleanly and the
              next run carries on; the extractor can read the files
   query      the SQL pyopensky builds for the script, from the library's own
              code with the network cut out
+  footprint  what --bounds and --max-altitude-m put into that SQL
   dry run    --dry-run writes nothing and does not even load the library
 
 Usage: .venv/bin/python tests/test_history_pull.py
-(the "query" test needs pyopensky and is skipped without it)
+(the "query" and "footprint" tests need pyopensky and are skipped without it)
 """
 import atexit
 import contextlib
@@ -73,9 +75,11 @@ class FakeArchive:
     def __init__(self, aircraft=3):
         self.aircraft = aircraft
         self.calls, self.fail_at, self.empty_at = [], None, None
+        self.bounds = []                                      # the box of every query, as the library receives it
 
     def history(self, start, stop, *args, bounds=None, selected_columns=(), compress=False):
         self.calls.append(start)
+        self.bounds.append(bounds)
         hour = lambda when: None if when is None else int(when.timestamp())   # as the script names an hour
         if start == hour(self.fail_at):
             raise RuntimeError("QUERY_QUEUE_FULL")
@@ -117,6 +121,26 @@ def test_hours():
             refused.append(True)
     return ok and all(refused), (f"a day gives 24 hours, one hour and a month end are right; "
                                  f"4 misshapen ranges refused: {all(refused)}")
+
+
+def test_bounds():
+    box = "42.0458,-83.5784,42.3792,-83.1284"
+    parsed = hp.parse_bounds(box) == (42.0458, -83.5784, 42.3792, -83.1284)
+    spaced = hp.parse_bounds("41.2, -84.6, 43.2, -82.1") == hp.DTW_BOUNDS      # as the flag's default spells it
+    default = hp.parse_bounds(hp.DTW_BOUNDS_TEXT) == hp.DTW_BOUNDS
+    refused = []
+    for text in ("41.2,-84.6,43.2", "41.2,-84.6,43.2,-82.1,0", "41.2,west,43.2,-82.1",   # not four numbers
+                 "43.2,-84.6,41.2,-82.1", "41.2,-82.1,43.2,-84.6",                      # an edge on the wrong side
+                 "41.2,-184.6,43.2,-82.1", "91,-84.6,93,-82.1"):                        # off the globe
+        try:
+            hp.parse_bounds(text)
+            refused.append(False)
+        except ValueError:
+            refused.append(True)
+    ok = parsed and spaced and default and all(refused)
+    return ok, (f"four numbers, south,west,north,east, come back in the script's order: {parsed}; "
+                f"spaces after the commas are allowed: {spaced}; the default text is the Detroit-Windsor box: {default}; "
+                f"7 misshapen boxes refused: {all(refused)}")
 
 
 def test_schema():
@@ -217,23 +241,30 @@ def test_resuming():
                 f"the extractor reads the files: {reads}")
 
 
-def test_query():
-    if Trino is None:
-        return None, "pyopensky is not installed in this Python, so the query could not be checked " \
-                     "(run the tests with .venv/bin/python)"
+def build(hour, **what):
+    """What fetch_hour() asks the library for one hour: the library's real
+    code, up to the network. (the SQL, the values bound in it, what was
+    handed to the library, the frame the script makes of the answer)"""
     captured, real = {}, Trino.query
     Trino.query = lambda self, stmt, cached=True, compress=False: \
         captured.update(stmt=stmt, cached=cached, compress=compress) or pd.DataFrame()
     try:
-        start, stop = hp.windows("2025-09-01 12:00", "2025-09-01 13:00")[0]
-        out = hp.fetch_hour(Trino(), start, stop)                # the library's real code, up to the network
+        out = hp.fetch_hour(Trino(), *hour, **what)
     finally:
         Trino.query = real
     compiled = captured["stmt"].compile()
-    sql, params = str(compiled), compiled.params
+    return str(compiled), compiled.params, captured, out
+
+
+def test_query():
+    if Trino is None:
+        return None, "pyopensky is not installed in this Python, so the query could not be checked " \
+                     "(run the tests with .venv/bin/python)"
+    hour = hp.windows("2025-09-01 12:00", "2025-09-01 13:00")[0]
+    sql, params, captured, out = build(hour)
     bound = lambda pattern: params[re.search(pattern, sql).group(1)]   # what is bound where the pattern matches
     epoch = lambda value: int(pd.Timestamp(value).timestamp())
-    t0, t1 = int(start.timestamp()), int(stop.timestamp())
+    t0, t1 = int(hour[0].timestamp()), int(hour[1].timestamp())
     checks = {
         "the box, as west, south, east, north": (bound(r"lon >= :(\w+)"), bound(r"lon <= :(\w+)"),
                                                  bound(r"lat >= :(\w+)"), bound(r"lat <= :(\w+)")) == (-84.6, -82.1, 41.2, 43.2),
@@ -249,6 +280,35 @@ def test_query():
     return not wrong, (f"all {len(checks)} checks on the query pass" if not wrong else f"failed: {wrong}")
 
 
+def test_footprint():
+    if Trino is None:
+        return None, "pyopensky is not installed in this Python, so the query could not be checked " \
+                     "(run the tests with .venv/bin/python)"
+    hour = hp.windows("2025-09-01 12:00", "2025-09-01 13:00")[0]
+    sql, params, _, _ = build(hour, bounds=(42.0, -83.6, 42.4, -83.1), max_alt_m=900)
+    plain = build(hour)[0]
+    out, archive = tempfile.mkdtemp(), FakeArchive()
+    with quiet():
+        hp.pull(archive, hp.make_plan([hour], out, False), 0, (42.0, -83.6, 42.4, -83.1), 900)
+    shutil.rmtree(out)
+    bound = lambda pattern: params[re.search(pattern, sql).group(1)]
+    either = re.search(r"\(state_vectors_data4\.baroaltitude <= :(\w+) OR state_vectors_data4\.geoaltitude <= :(\w+) "
+                       r"OR state_vectors_data4\.onground\)", sql)
+    checks = {
+        "the box, as west, south, east, north": (bound(r"lon >= :(\w+)"), bound(r"lon <= :(\w+)"),
+                                                 bound(r"lat >= :(\w+)"), bound(r"lat <= :(\w+)")) == (-83.6, -83.1, 42.0, 42.4),
+        "the library is handed the same box, as west, south, east, north": archive.bounds == [(-83.6, 42.0, -83.1, 42.4)],
+        "at or below the cap by either altitude, or on the ground, as one alternative":
+            either is not None and (params[either.group(1)], params[either.group(2)]) == (900, 900),
+        "the staleness filter and the columns are kept": bound(r"lastcontact <= :(\w+)") == 15
+        and re.findall(r"state_vectors_data4\.(\w+)", sql.split("FROM")[0]) == list(hp.ARCHIVE_COLUMNS),
+        "without a cap the query filters on no altitude": not any(c in plain[plain.index("WHERE"):]
+                                                                  for c in ("baroaltitude", "geoaltitude", "onground")),
+    }
+    wrong = [name for name, good in checks.items() if not good]
+    return not wrong, (f"all {len(checks)} checks on --bounds and --max-altitude-m pass" if not wrong else f"failed: {wrong}")
+
+
 def test_dry_run():
     root = tempfile.mkdtemp()
     out = os.path.join(root, "archive")
@@ -258,18 +318,30 @@ def test_dry_run():
     run = lambda *more: subprocess.run([sys.executable, script, *more], capture_output=True, text=True, env=env)
     plan = run("--dry-run", "--start", "2025-09-01", "--stop", "2025-09-02", "--out", out)
     bad = run("--dry-run", "--start", "2025-09-01 06:30", "--stop", "2025-09-01 07:00", "--out", out)
-    shown = "24 hour(s) of UTC time" in plan.stdout and "nothing is fetched" in plan.stdout and plan.returncode == 0
+    shown = "24 hour(s) of UTC time" in plan.stdout and "nothing is fetched" in plan.stdout and plan.returncode == 0 \
+        and "box: latitude 41.2 to 43.2, longitude -84.6 to -82.1" in plan.stdout
     refused = bad.returncode != 0 and "whole hours" in bad.stderr
+    day = ("--dry-run", "--start", "2025-09-01", "--stop", "2025-09-02", "--out", out)
+    small = run(*day, "--bounds", "42.0458,-83.5784,42.3792,-83.1284", "--max-altitude-m", "900")
+    flipped = run(*day, "--bounds", "43.2,-84.6,41.2,-82.1")            # the north edge given as the south
+    below_sea = run(*day, "--max-altitude-m", "-5")
+    footprint = (small.returncode == 0
+                 and "box: latitude 42.0458 to 42.3792, longitude -83.5784 to -83.1284" in small.stdout
+                 and "altitude: at or below 900 m, or on the ground" in small.stdout)
+    refuses_box = flipped.returncode != 0 and "--bounds" in flipped.stderr
+    refuses_cap = below_sea.returncode != 0 and "--max-altitude-m must not be negative" in below_sea.stderr
     left_nothing = not os.path.exists(out) and not os.path.exists(os.path.join(root, "config")) \
         and not os.path.exists(os.path.join(root, "cache"))
     shutil.rmtree(root)
-    ok = shown and refused and left_nothing
-    return ok, (f"shows 24 hours and says it fetches nothing: {shown}; refuses a half hour: {refused}; "
-                f"creates no output folder and never loads the library: {left_nothing}")
+    ok = shown and refused and left_nothing and footprint and refuses_box and refuses_cap
+    return ok, (f"shows 24 hours, the Detroit-Windsor box and that it fetches nothing: {shown}; refuses a half hour: {refused}; "
+                f"creates no output folder and never loads the library: {left_nothing}; "
+                f"shows a smaller box and a cap: {footprint}; refuses a box with its edges crossed: {refuses_box}; "
+                f"refuses a negative cap: {refuses_cap}")
 
 
 def main():
-    tests = [test_hours, test_schema, test_thinning, test_resuming, test_query, test_dry_run]
+    tests = [test_hours, test_bounds, test_schema, test_thinning, test_resuming, test_query, test_footprint, test_dry_run]
     skipped = failures = 0
     for t in tests:
         ok, detail = t()
