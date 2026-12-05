@@ -340,8 +340,45 @@ def test_dry_run():
                 f"refuses a negative cap: {refuses_cap}")
 
 
+def test_progress_race():
+    if Trino is None:
+        return None, "pyopensky is not installed in this Python (run the tests with .venv/bin/python)"
+
+    class Result:
+        """A query result whose cursor vanishes between two looks, as SQLAlchemy's does when a download ends."""
+        def __init__(self):
+            self.looks = 0
+        @property
+        def cursor(self):
+            self.looks += 1
+            stats = {"state": "RUNNING", "progressPercentage": 50.0}
+            return type("Cursor", (), {"stats": stats})() if self.looks % 2 else None
+        def fetchmany(self, n):
+            return [(1, "a"), (2, "b")]
+        def keys(self):
+            return ["x", "y"]
+
+    def drain(trino_class):
+        with quiet():
+            frames = list(trino_class.process_result(object.__new__(trino_class), Result()))
+        return sum(len(f) for f in frames)
+
+    try:
+        drain(Trino)
+        library_races = False
+    except AttributeError:
+        library_races = True                                 # the bug this guards against; if pyopensky fixes it, fine
+    safe = hp.make_trino().__class__
+    try:
+        rows = drain(safe)
+    except AttributeError as e:
+        return False, f"progress polling still trips over a vanished cursor: {e}"
+    return rows == 2, f"rows survive a cursor that vanishes mid-poll (installed pyopensky {'races' if library_races else 'does not race'} here)"
+
+
 def main():
-    tests = [test_hours, test_bounds, test_schema, test_thinning, test_resuming, test_query, test_footprint, test_dry_run]
+    tests = [test_hours, test_bounds, test_schema, test_thinning, test_resuming, test_query, test_footprint, test_dry_run,
+             test_progress_race]
     skipped = failures = 0
     for t in tests:
         ok, detail = t()

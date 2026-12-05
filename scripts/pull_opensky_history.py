@@ -196,6 +196,60 @@ def fetch_hour(trino, start: datetime, stop: datetime, bounds: tuple = DTW_BOUND
     return to_live_schema(raw)
 
 
+def make_trino():
+    """A pyopensky Trino whose progress bar cannot trip over the finishing download.
+
+    pyopensky's Trino.process_result fetches rows on a worker thread while the
+    main thread polls res.cursor.stats for the progress bar. When the worker
+    drains the result, SQLAlchemy closes it and sets res.cursor to None, and
+    pyopensky's `if res.cursor is not None: ... res.cursor.stats[...]` can see
+    the None between its check and its use: "AttributeError: 'NoneType' object
+    has no attribute 'stats'", at random, on a query that was fine. This keeps
+    the same behaviour but reads the cursor once per look and treats a vanished
+    cursor as "done".
+    """
+    import time
+    from multiprocessing.pool import ThreadPool
+    from pyopensky.trino import Trino
+    from tqdm import tqdm
+
+    class SafeTrino(Trino):
+        def process_result(self, res, batch_size: int = 50_000):
+            pool = ThreadPool(processes=1)
+            try:
+                async_result = pool.apply_async(res.fetchmany, (batch_size,))
+                percentage = 0
+
+                def progress(bar):
+                    nonlocal percentage
+                    cursor = res.cursor                      # one read: it can turn None at any moment
+                    stats = getattr(cursor, "stats", None) if cursor is not None else None
+                    if stats:
+                        bar.set_description(stats["state"])
+                        new = stats["progressPercentage"]
+                        bar.update(new - percentage)
+                        percentage = new
+
+                with tqdm(unit="%", unit_scale=True) as bar:
+                    while not async_result.ready():
+                        progress(bar)
+                        time.sleep(0.1)
+                    progress(bar)
+                sequence_rows = async_result.get()           # re-raises a failed fetch
+            finally:
+                pool.close()
+
+            with tqdm(unit="lines", unit_scale=True, desc="DOWNLOAD") as download_bar:
+                download_bar.update(len(sequence_rows))
+                yield pd.DataFrame.from_records(sequence_rows, columns=res.keys())
+                while len(sequence_rows) == batch_size:
+                    sequence_rows = res.fetchmany(batch_size)
+                    download_bar.update(len(sequence_rows))
+                    yield pd.DataFrame.from_records(sequence_rows, columns=res.keys())
+
+    return SafeTrino()
+
+
 def hour_path(out_dir: str, start: datetime) -> str:
     return os.path.join(out_dir, f"dtw_hist_{start:%Y%m%d_%H}.parquet")
 
@@ -281,10 +335,10 @@ def main():
 
     # Imported here, not at the top: importing pyopensky reads its settings
     # and creates its configuration and cache folders.
-    from pyopensky.trino import Trino
+    trino = make_trino()
     os.makedirs(args.out, exist_ok=True)
     print(f"{done} hour(s) already have a file and are skipped; fetching {len(hours) - done}.")
-    pull(Trino(), plan, args.min_interval, bounds, args.max_altitude_m)
+    pull(trino, plan, args.min_interval, bounds, args.max_altitude_m)
 
 
 if __name__ == "__main__":
