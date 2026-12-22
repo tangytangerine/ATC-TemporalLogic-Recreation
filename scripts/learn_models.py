@@ -9,8 +9,10 @@ things, and so does this script:
   structure   Where does the centroid (the mean flight of the pattern)
               change slope? Found by piecewise regression: the best
               piecewise-linear fit of the centroid gives the breakpoints.
-  parameters  The model is an upper and a lower bound around the centroid
-              on each piece, chosen to minimise the paper's Eq. (3):
+  parameters  The model is an upper and a lower bound around the centroid,
+              offsets above and below it that are linear in u between the
+              breakpoints and continuous across them (the paper's Fig. 5),
+              chosen to minimise the paper's Eq. (3):
 
                   f = tightness - eps + (1 / alpha N) * sum_i mu_i
 
@@ -31,12 +33,37 @@ things, and so does this script:
               flight is closest to it. Negative means anomalous; anomalous
               flights' r is rescaled to [0, 1] (their r-hat).
 
-By default every piece has a band of constant width (a parallel strip).
-With --wedges a bound may also widen or narrow linearly within a piece, as
-in the paper's example regions (Fig. 5). Wedges are not the default: they
-reject more new flights than constant-width bands at every sample size
-tried (34-48% against 25-33% at 20 flights; 1.7-2.1% against 1.5-1.6% at
-800; see the table below).
+The shape of the offsets is set by --bands:
+
+  continuous  (default) each offset is piecewise linear and continuous: its
+              parameters are its values at the breakpoints and at the end
+              of the domain, interpolated linearly in between. The band
+              widens and narrows with the flights, as in the paper's
+              example regions (Fig. 5), and never jumps
+  wedge       linear on each piece, but free to jump at a breakpoint
+  constant    a strip of constant width on each piece (the earlier default)
+
+The offsets are added to the centroid itself by default: the piecewise fit
+only places the breakpoints. With --center piecewise they are added instead
+to the continuous piecewise-linear least-squares fit of the centroid, knots
+at the breakpoints (each moved by at most a grid point or two to where that
+fit is best), so the centre and both bounds are piecewise linear; for the
+horizontal feature the reference path is the piecewise-linear fit of the
+centroid path. On KDTW-ARR-03R-P5 this changes the flights flagged by at
+most a few per alpha (scripts/learn_models.py --center).
+
+Each is linear in its parameters, so Eq. (3) stays a linear program (see
+band_basis and fit_bounds). The three are nested in what they can fit:
+wedge > continuous > one strip for the whole domain, so a wedge is never
+looser than a continuous band, which is never looser than one strip. On
+KDTW-ARR-03R-P5 (404 flights) the continuous band is 4-16% narrower than
+the constant one, feature by feature, and the wedge 1-7% narrower again.
+Narrower bands leave more new flights outside: learning from 300 of its
+flights and scoring the rest, 3.4% of held-out flights are flagged per
+feature with continuous bands, 2.7% with constant and 4.4% with wedges
+(scripts/compare_bands.py). The held-out table below is for the constant
+and wedge bands, as measured by scripts/evaluate_models.py before
+continuous bands existed.
 
 The paper gives no value for alpha. With constant-width bands the
 optimiser leaves out, on each side of each piece, the flights beyond the
@@ -88,7 +115,8 @@ Outputs: data/models/model_library.json    the models, one per pattern and
 
 Usage:
     python scripts/learn_models.py
-    python scripts/learn_models.py --wedges --alpha 0.002 --no-plot
+    python scripts/learn_models.py --bands constant --alpha 0.002 --no-plot
+    python scripts/learn_models.py --pattern KDTW-ARR-03R-P5 --out data/models_one
 """
 import argparse
 import json
@@ -108,7 +136,7 @@ SPER_WINDOW = 4        # grid points either side for the altitude slope (2 nm on
 ALPHA = 0.0002         # Eq. (3) trade-off; see --alpha
 MIN_FLIGHTS = 100      # flights a pattern needs before a model is learned; see the note at the top
 MIN_COVER = 0.5        # share of them that must have data at a path point
-MAX_PIECES = 5
+MAX_PIECES = 3          # most pieces a model may have (was 5)
 MIN_PIECE_NM = 4.0
 PENALTY = 3.0          # BIC penalty per piece, times this. Plain BIC (1.0) puts a knee into
                        # 17-31% of purely noisy one-coordinate centroids, because it does not
@@ -313,92 +341,157 @@ def _hull(d, y, upper):
     return keep
 
 
-def fit_bounds(D, u, pieces, alpha, taper=False):
+BANDS = ("constant", "wedge", "continuous")
+
+
+def band_kind(bands=None, taper=False) -> str:
+    """The band type: `bands` if given, else the old flag (taper=True: wedge)."""
+    kind = bands or ("wedge" if taper else "constant")
+    if kind not in BANDS:
+        raise ValueError(f"unknown band type {kind!r}; one of {BANDS}")
+    return kind
+
+
+def band_basis(u, pieces, bands):
+    """(B, knots): the offsets of a band at the grid points are w = B @ theta.
+
+    pieces: breakpoints as grid indices [0, ..., M]. One column of B per
+    parameter of one side of the band:
+
+      constant    one offset per piece, the band a strip on each piece (K
+                  columns)
+      wedge       per piece an offset at its start and a slope, so the band
+                  widens or narrows linearly within a piece and may jump at a
+                  breakpoint (2K columns)
+      continuous  the offset at each breakpoint and at the end of the domain,
+                  interpolated linearly in between: piecewise linear and
+                  continuous (K + 1 columns, hat functions)
+
+    knots: the u of each parameter for "continuous" (else None). B has at
+    most two non-zeros per row, so the program stays sparse.
+    """
+    M = len(u)
+    pieces = np.asarray(pieces)
+    K = len(pieces) - 1
+    seg = np.zeros(M, int)
+    for k in range(K):
+        seg[pieces[k]:pieces[k + 1]] = k
+    rows = np.arange(M)
+    if bands == "constant":
+        B = sparse.csr_matrix((np.ones(M), (rows, seg)), shape=(M, K))
+        return B, None
+    if bands == "wedge":
+        d = u - u[pieces[seg]]
+        B = sparse.csr_matrix((np.r_[np.ones(M), d], (np.r_[rows, rows], np.r_[2 * seg, 2 * seg + 1])),
+                              shape=(M, 2 * K))
+        return B, None
+    # continuous: knots at the start of every piece and at the last grid point
+    knots = np.r_[u[pieces[:-1]], u[M - 1]]
+    t = (u - knots[seg]) / np.maximum(knots[seg + 1] - knots[seg], 1e-12)
+    B = sparse.csr_matrix((np.r_[1 - t, t], (np.r_[rows, rows], np.r_[seg, seg + 1])), shape=(M, K + 1))
+    return B, knots
+
+
+def fit_bounds(D, u, pieces, alpha, taper=False, bands=None, full=False):
     """Bounds that minimise Eq. (3), as offsets above (w_up) and below (w_lo)
     the centroid at each grid point.
 
     D: (N, M) distance of each flight from the centroid, NaN where the flight
-    has no data. On piece k the offsets are p + q (u - u_k) above and
-    n + m (u - u_k) below; flight i has slack xi_i >= eps/2 - margin_i. Eq.
-    (3) and all constraints are linear in (p, q, n, m, eps, xi). By default
-    q = m = 0: every piece gets a band of constant width. With taper=True
-    the band may widen or narrow within a piece (a wedge).
+    has no data. Each side of the band is w = B theta (band_basis): constant
+    on each piece (the default), a wedge on each piece, or continuous and
+    piecewise linear over the whole domain (bands="continuous"); taper=True
+    is the old name for bands="wedge". Flight i has slack
+    xi_i >= eps/2 - margin_i. Eq. (3) and all constraints are linear in
+    (theta_up, theta_lo, eps, xi), so it is a linear program.
 
     The program has one row per flight and piece, not per grid point: a
     bound of constant width is pushed out only by a flight's largest and
-    smallest deviation on the piece, a wedge only by the points on the
-    convex hull of its deviations. Every other row is implied by these, so
-    the feasible set is the same, and a pattern of any size stays tractable.
+    smallest deviation on the piece, a bound that is linear on the piece
+    (wedge, continuous) only by the points on the convex hull of its
+    deviations. Every other row is implied by these, so the feasible set is
+    the same, and a pattern of any size stays tractable. The offsets must
+    be >= 0 at both ends of each piece, hence everywhere, a bound being
+    linear on a piece.
 
-    The gap eps comes out 0 whenever the piece lengths add up to more than
-    1 nm, which they always do here. Widening every bound by delta / 2 and
-    raising eps by delta leaves every slack as it was, and costs delta x
-    (path length) in tightness against the delta that -eps gains. With a
-    tightness that is linear in the bounds, as the paper's is, eps is
-    therefore 0, or undetermined at exactly 1 nm.
+    The gap eps comes out 0 whenever the domain is longer than 1 nm, which
+    it always is here. Widening every bound by delta / 2 and raising eps by
+    delta leaves every slack as it was, and costs delta x (path length) in
+    tightness against the delta that -eps gains. With a tightness that is
+    linear in the bounds, as the paper's is, eps is therefore 0, or
+    undetermined at exactly 1 nm. This holds for every band type.
+
+    Returns (w_up, w_lo, eps), and with full=True also a dict of the band's
+    parameters (theta per side, knots).
     """
+    kind = band_kind(bands, taper)
     N, M = D.shape
     pieces = np.asarray(pieces)
     K = len(pieces) - 1
     seg = np.zeros(M, int)
     for k in range(K):
         seg[pieces[k]:pieces[k + 1]] = k
+    B, knots = band_basis(u, pieces, kind)
+    nt = B.shape[1]
     du = float(np.mean(np.diff(u)))          # path length each grid point stands for
-    e = 4 * K                                # index of eps; the N slacks follow
+    e = 2 * nt                               # index of eps; the N slacks follow
     nvar = e + 1 + N
     c = np.zeros(nvar)
-    for k in range(K):                       # tightness: sum of both offsets over the path
-        m, dd = seg == k, u - u[pieces[k]]
-        c[4 * k] = c[4 * k + 2] = du * m.sum()
-        c[4 * k + 1] = c[4 * k + 3] = du * dd[m].sum()
+    tight = du * np.asarray(B.sum(0)).ravel()     # tightness: sum of both offsets over the path
+    c[:nt], c[nt:2 * nt] = tight, tight
     c[e] = -1.0                              # - eps: the gap is maximised
     c[e + 1:] = 1.0 / (alpha * N)
 
     I, J = np.nonzero(np.isfinite(D))        # I ascending: a flight's entries are contiguous
     k, d, v = seg[J], u[J] - u[pieces[seg[J]]], D[I, J]
-    if taper:
-        up, lo = np.zeros(len(I), bool), np.zeros(len(I), bool)
-        for i in np.flatnonzero(np.bincount(I, minlength=N)):
-            a, b = np.searchsorted(I, [i, i + 1])
-            for piece in np.unique(k[a:b]):
-                r = a + np.flatnonzero(k[a:b] == piece)
-                up[r[_hull(d[r], v[r], True)]] = True
-                lo[r[_hull(d[r], v[r], False)]] = True
-        ru, rl = np.flatnonzero(up), np.flatnonzero(lo)
-    else:
+    if kind == "constant":
         key = I * K + k                      # flight and piece
         order = np.lexsort((v, key))         # by flight and piece, then by deviation
         first = np.r_[True, key[order][1:] != key[order][:-1]]
         last = np.r_[first[1:], True]
         rl, ru = order[first], order[last]   # the smallest, the largest deviation
+    else:
+        up, lo = np.zeros(len(I), bool), np.zeros(len(I), bool)
+        key = I * K + k
+        starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])   # J ascending within a flight
+        ends = np.r_[starts[1:], len(key)]
+        for a, b in zip(starts, ends):
+            r = np.arange(a, b)
+            if len(r) <= 2:
+                up[r] = lo[r] = True
+                continue
+            up[r[_hull(d[r], v[r], True)]] = True
+            lo[r[_hull(d[r], v[r], False)]] = True
+        ru, rl = np.flatnonzero(up), np.flatnonzero(lo)
 
-    def touch(Ir, kr, dr, vr, side):
-        """-offset - slope * d - xi_i + eps/2 <= -v (side 0, upper bound) or v (side 2, lower)."""
-        n = len(Ir)
-        rows = np.tile(np.arange(n), 4)
-        cols = np.r_[4 * kr + side, 4 * kr + side + 1, np.full(n, e), e + 1 + Ir]
-        vals = np.r_[-np.ones(n), -dr, 0.5 * np.ones(n), -np.ones(n)]
-        return sparse.coo_matrix((vals, (rows, cols)), shape=(n, nvar))
+    def touch(rows, side):
+        """-w(u_j) - xi_i + eps/2 <= -v (side 0, upper bound) or v (side 1, lower)."""
+        n = len(rows)
+        Bj = B[J[rows]]
+        left = sparse.hstack([-Bj if side == 0 else sparse.csr_matrix((n, nt)),
+                              -Bj if side == 1 else sparse.csr_matrix((n, nt))])
+        rest = sparse.coo_matrix((np.r_[0.5 * np.ones(n), -np.ones(n)],
+                                  (np.r_[np.arange(n), np.arange(n)], np.r_[np.zeros(n, int), 1 + I[rows]])),
+                                 shape=(n, 1 + N))
+        return sparse.hstack([left, rest])
 
-    z = np.zeros(len(ru))
-    kk = np.arange(K)                        # offsets >= 0 at the far end of each piece
-    L = u[pieces[1:] - 1] - u[pieces[:-1]]
-    ends = sparse.coo_matrix(
-        (np.r_[-np.ones(2 * K), -L, -L],
-         (np.r_[kk, K + kk, kk, K + kk], np.r_[4 * kk, 4 * kk + 2, 4 * kk + 1, 4 * kk + 3])),
-        shape=(2 * K, nvar))
-    A = sparse.vstack([touch(I[ru], k[ru], d[ru] if taper else z, v[ru], 0),
-                       touch(I[rl], k[rl], d[rl] if taper else z, v[rl], 2),
-                       ends]).tocsc()
-    b = np.r_[-v[ru], v[rl], np.zeros(2 * K)]
-    slope = (None, None) if taper else (0, 0)
-    bounds = [(0, None), slope, (0, None), slope] * K + [(0, None)] * (N + 1)
+    # offsets >= 0 at both ends of every piece
+    ends_idx = np.unique(np.r_[pieces[:-1], np.minimum(pieces[1:], M) - 1])
+    Be = B[ends_idx]
+    zero = sparse.csr_matrix((len(ends_idx), nt))
+    nonneg = sparse.vstack([sparse.hstack([-Be, zero]), sparse.hstack([zero, -Be])])
+    nonneg = sparse.hstack([nonneg, sparse.csr_matrix((nonneg.shape[0], 1 + N))])
+    A = sparse.vstack([touch(ru, 0), touch(rl, 1), nonneg]).tocsc()
+    b = np.r_[-v[ru], v[rl], np.zeros(nonneg.shape[0])]
+    bounds = [(None, None)] * (2 * nt) + [(0, None)] * (N + 1)
     res = linprog(c, A_ub=A, b_ub=b, bounds=bounds, method="highs")
     if res.status != 0:
         raise RuntimeError(f"Eq. (3) has no solution here (linprog: {res.message})")
-    k = seg
-    w_up = res.x[4 * k] + res.x[4 * k + 1] * (u - u[pieces[k]])
-    w_lo = res.x[4 * k + 2] + res.x[4 * k + 3] * (u - u[pieces[k]])
+    th_up, th_lo = res.x[:nt], res.x[nt:2 * nt]
+    w_up, w_lo = B @ th_up, B @ th_lo
+    w_up, w_lo = np.maximum(w_up, 0.0), np.maximum(w_lo, 0.0)     # solver round-off below zero
+    if full:
+        return w_up, w_lo, float(res.x[e]), dict(bands=kind, theta_up=th_up.tolist(), theta_lo=th_lo.tolist(),
+                                                  knots=None if knots is None else knots.tolist())
     return w_up, w_lo, float(res.x[e])
 
 
@@ -435,7 +528,56 @@ def excursions(D, w_up, w_lo):
     return out
 
 
-def fit_model(u, S, alpha, pieces=None, taper=False, sample=0):
+CENTERS = ("centroid", "piecewise")
+
+
+def piecewise_fit(u, Y, pieces):
+    """Continuous piecewise-linear least-squares fit of Y(u) (M,) or (M, d), with knots at the
+    start of every piece and at the end of the domain (the knots of a continuous band).
+    NaN rows are left out of the fit; the fit is defined at every u."""
+    Y = np.asarray(Y, float)
+    one = Y.ndim == 1
+    Y = Y[:, None] if one else Y
+    B, _ = band_basis(u, pieces, "continuous")
+    B = B.toarray()
+    out = np.empty_like(Y)
+    for c in range(Y.shape[1]):
+        ok = np.isfinite(Y[:, c])
+        theta, *_ = np.linalg.lstsq(B[ok], Y[ok, c], rcond=None)
+        out[:, c] = B @ theta
+    return out[:, 0] if one else out
+
+
+def refine_knots(u, Y, pieces, min_nm=MIN_PIECE_NM):
+    """Breakpoints for a continuous piecewise-linear fit of Y(u).
+
+    piecewise() fits a separate line to each piece, so for a continuous
+    centroid the point at a knee lies on both lines and either piece may take
+    it: the breakpoint can land one grid point after the knee. A continuous
+    fit puts its knot at the first point of a piece, and so would miss the
+    knee by a grid step. Each inner breakpoint is therefore moved by at most
+    one grid point either way, to where the continuous fit's squared error is
+    smallest, keeping every piece at least min_nm long (two passes)."""
+    Y = np.asarray(Y, float)
+    Y = Y[:, None] if Y.ndim == 1 else Y
+    pieces = list(pieces)
+    min_len = max(3, int(math.ceil(min_nm / (u[1] - u[0]))))
+
+    def sse(pc):
+        return float(np.nansum((piecewise_fit(u, Y, np.asarray(pc)) - Y) ** 2))
+    for _ in range(2):
+        for j in range(1, len(pieces) - 1):
+            best, best_e = pieces[j], sse(pieces)
+            for cand in (pieces[j] - 1, pieces[j] + 1):
+                if cand - pieces[j - 1] >= min_len and pieces[j + 1] - cand >= min_len:
+                    e = sse(pieces[:j] + [cand] + pieces[j + 1:])
+                    if e < best_e - 1e-12 * max(best_e, 1.0):
+                        best, best_e = cand, e
+            pieces[j] = best
+    return pieces
+
+
+def fit_model(u, S, alpha, pieces=None, taper=False, sample=0, bands=None, center=None):
     """One pattern, one feature -> a model (plain dict, JSON-ready).
 
     u: (M,) path distances the pattern is defined on; S: (N, M) the feature
@@ -444,16 +586,32 @@ def fit_model(u, S, alpha, pieces=None, taper=False, sample=0):
     path; otherwise they are found from the centroid of S. With `sample`
     the bounds are learned from that many randomly chosen flights of the
     pattern (0: from all of them); every flight is scored against them.
+    `bands`: the band type (see fit_bounds; default constant, taper=True: wedge).
+
+    `center`: what the offsets are added to. "centroid" (default): the
+    centroid itself, the pointwise mean of the flights; the piecewise fit only
+    places the breakpoints. "piecewise": the continuous piecewise-linear
+    least-squares fit of the centroid with knots at the breakpoints, so that
+    centre and bounds are all piecewise linear. An array: that reference.
     """
+    centroid = nanmean(S)
     if pieces is None:
-        pieces = piecewise(u, nanmean(S)[:, None])
-    center = nanmean(S)
+        pieces = piecewise(u, centroid[:, None])
+        if isinstance(center, str) and center == "piecewise":
+            pieces = refine_knots(u, centroid, pieces)
+    if center is None or (isinstance(center, str) and center == "centroid"):
+        ref, kind = centroid, "centroid"
+    elif isinstance(center, str) and center == "piecewise":
+        ref, kind = piecewise_fit(u, centroid, np.asarray(pieces)), "piecewise"
+    else:
+        ref, kind = np.asarray(center, float), "given"
+    center = ref
     D = S - center
     N = S.shape[0]
     fit = D
     if sample and sample < N:
         fit = D[np.sort(np.random.default_rng(0).choice(N, sample, replace=False))]
-    w_up, w_lo, eps = fit_bounds(fit, u, pieces, alpha, taper)
+    w_up, w_lo, eps, band = fit_bounds(fit, u, pieces, alpha, taper, bands, full=True)
     r, at = robustness(D, w_up, w_lo)
     occurrences = excursions(D, w_up, w_lo)
     N = S.shape[0]
@@ -469,7 +627,8 @@ def fit_model(u, S, alpha, pieces=None, taper=False, sample=0):
                 n_flights=int(N), tightness=tight, hinge=hinge,
                 cost=tight - eps + hinge / (alpha * N),
                 r=r.tolist(), at=[int(a) for a in at], anomalous=anomalous.tolist(),
-                occurrences=occurrences.tolist(), r_hat=r_hat.tolist())
+                occurrences=occurrences.tolist(), r_hat=r_hat.tolist(),
+                bands=band["bands"], knots=band["knots"], center_kind=kind, centroid=centroid.tolist())
 
 
 def piece_indices(model) -> list:
@@ -487,30 +646,46 @@ def piece_indices(model) -> list:
     return idx + [len(u)]
 
 
-def pattern_models(pid, t: pd.DataFrame, grid, alpha, taper=False, sample=0):
+def pattern_models(pid, t: pd.DataFrame, grid, alpha, taper=False, sample=0, bands=None, center=None):
     """The five models of one pattern, learned from its flights' series.
 
     t: the pattern's rows of feature_table(), which hold each flight's
     position and features at its resampled path points. Returns
     {feature: model}; every model carries the pattern id, the flight ids
     and a sentence describing it.
+
+    center="piecewise": every reference is piecewise linear. For the profile
+    features the offsets are added to the piecewise-linear fit of the
+    centroid. For the horizontal feature the centroid path is replaced by its
+    piecewise-linear fit (x and y each fitted against u, knots at the
+    breakpoints): lateral offsets are measured from that path, which is
+    straight on every piece, and the band is centred on it (offset 0).
     """
+    piecewise_center = center == "piecewise"
     X, Y = to_matrix(t, grid, "x_nm"), to_matrix(t, grid, "y_nm")
     need = max(3, math.ceil(MIN_COVER * len(t.flight_id.unique())))
     where = domain(X, need)                       # where the pattern is defined
     px, py = nanmean(X[:, where]), nanmean(Y[:, where])
     pieces = piecewise(grid[where], np.c_[px, py])
+    rx, ry = px, py                               # the reference path
+    if piecewise_center:
+        pieces = refine_knots(grid[where], np.c_[px, py], pieces)
+        rx, ry = piecewise_fit(grid[where], np.c_[px, py], np.asarray(pieces)).T
     lateral = np.full(X.shape, np.nan)
-    lateral[:, where] = cross_track(X[:, where], Y[:, where], px, py, pieces)
+    lateral[:, where] = cross_track(X[:, where], Y[:, where], rx, ry, pieces)
     models = {}
     for f in FEATURES:
         if f == "horizontal":
-            m = fit_model(grid[where], lateral[:, where], alpha, pieces, taper=taper, sample=sample)
-            m["path"] = dict(u=grid[where].tolist(), x=px.tolist(), y=py.tolist())
+            m = fit_model(grid[where], lateral[:, where], alpha, pieces, taper=taper, sample=sample, bands=bands,
+                          center=np.zeros(len(px)) if piecewise_center else None)
+            if piecewise_center:
+                m["center_kind"] = "piecewise"
+            m["path"] = dict(u=grid[where].tolist(), x=rx.tolist(), y=ry.tolist())
+            m["path_centroid"] = dict(x=px.tolist(), y=py.tolist())
         else:
             S = to_matrix(t, grid, f)
             w = domain(S, need)
-            m = fit_model(grid[w], S[:, w], alpha, taper=taper, sample=sample)
+            m = fit_model(grid[w], S[:, w], alpha, taper=taper, sample=sample, bands=bands, center=center)
         m.update(pattern_id=pid, feature=f, unit=UNITS[f],
                  flight_ids=[str(x) for x in t.flight_id.unique()])
         m["statement"] = describe(m, f)
@@ -552,11 +727,22 @@ def describe(model, feature):
     u, c, up, lo = (np.asarray(model[k]) for k in ("u", "center", "w_up", "w_lo"))
     unit = UNITS[feature]
     parts = []
-    for a, b in zip(model["pieces"][:-1], model["pieces"][1:]):
+    bounds = model["pieces"]
+    for j, (a, b) in enumerate(zip(bounds[:-1], bounds[1:])):
         k = np.flatnonzero((u >= a - 1e-9) & (u <= b + 1e-9))
         mean = "" if feature == "horizontal" else f"mean {c[k][0]:.0f} to {c[k][-1]:.0f} {unit}; "
-        parts.append(f"{a:.1f}-{b:.1f} nm: {mean}-{lo[k][0]:.3g}/+{up[k][0]:.3g} {unit} at {a:.1f} nm,"
-                     f" -{lo[k][-1]:.3g}/+{up[k][-1]:.3g} at {b:.1f} nm")
+        # the band of this piece at its two ends: linear on the piece, so its value at b is
+        # extrapolated from the piece's own last two points (the next piece may start elsewhere)
+        own = k[u[k] < b - 1e-9] if j < len(bounds) - 2 else k
+        end = []
+        for w in (lo, up):
+            if len(own) >= 2 and u[own[-1]] < b - 1e-9:
+                slope = (w[own[-1]] - w[own[-2]]) / (u[own[-1]] - u[own[-2]])
+                end.append(w[own[-1]] + slope * (b - u[own[-1]]))
+            else:
+                end.append(w[own[-1]])
+        parts.append(f"{a:.1f}-{b:.1f} nm: {mean}-{lo[own[0]]:.3g}/+{up[own[0]]:.3g} {unit} at {a:.1f} nm,"
+                     f" -{end[0]:.3g}/+{end[1]:.3g} at {b:.1f} nm")
     return "; ".join(parts)
 
 
@@ -661,9 +847,15 @@ def main():
                          "almost the same for every feature and proportional to alpha: 3, 8 and 19 per "
                          "1000 at 0.0001, 0.0002 and 0.0004. The paper gives no value; the default "
                          "matches the average of the paper's tables (default %(default)s)")
-    ap.add_argument("--wedges", action="store_true",
-                    help="let a band widen or narrow linearly within a piece, as in the "
-                         "paper's Fig. 5 (default: constant width, which overfits less)")
+    ap.add_argument("--bands", choices=BANDS, default="continuous",
+                    help="shape of the upper and lower offsets from the centroid: continuous (piecewise "
+                         "linear, continuous at the breakpoints, as in the paper's Fig. 5), wedge (linear "
+                         "on each piece, free to jump at a breakpoint) or constant (a strip on each piece) "
+                         "(default %(default)s)")
+    ap.add_argument("--wedges", action="store_true", help="old name for --bands wedge")
+    ap.add_argument("--center", choices=CENTERS, default="centroid",
+                    help="what the offsets are added to: the centroid (pointwise mean of the flights) or its "
+                         "continuous piecewise-linear fit with knots at the breakpoints (default %(default)s)")
     ap.add_argument("--min-flights", type=int, default=MIN_FLIGHTS,
                     help="flights a pattern needs before a model is learned (default %(default)s): "
                          "models learned from 100 flights flag 6-7%% of new flights when "
@@ -671,17 +863,22 @@ def main():
     ap.add_argument("--fit-sample", type=int, default=0,
                     help="learn the bounds from at most this many randomly chosen flights of a "
                          "pattern; all of its flights are still scored (default %(default)s: all). "
-                         "Only needed with --wedges, which gets slow beyond a few thousand flights")
+                         "Only needed for very large patterns with sloped bands")
     ap.add_argument("--clusters", default=CLUSTERS, help="directory of the clustering stage")
     ap.add_argument("--traj", default=TRAJ, help="directory of the trajectory stage")
     ap.add_argument("--out", default=OUT_DEFAULT)
     ap.add_argument("--no-plot", action="store_true", help="skip the figures")
+    ap.add_argument("--pattern", action="append", help="learn only this pattern (repeatable)")
     args = ap.parse_args()
+    bands = "wedge" if args.wedges else args.bands
 
     paths = pd.read_parquet(os.path.join(args.clusters, "paths_resampled.parquet"))
     fc = pd.read_csv(os.path.join(args.clusters, "flights_clusters.csv"))
     n_with_runway = len(fc)
     fc = fc[fc.cluster >= 0].sort_values("flight_id")
+    if args.pattern:
+        fc = fc[fc.pattern_id.isin(args.pattern)]
+        paths = paths[paths.flight_id.isin(fc.flight_id)]
     flights = pd.read_parquet(os.path.join(args.traj, "flights.parquet"),
                               columns=["flight_id", "t", "alt_m", "spd_mps", "op"])
     tab = feature_table(paths, Fixes(flights[flights.flight_id.isin(paths.flight_id.unique())]))
@@ -694,7 +891,7 @@ def main():
         if len(grp) < args.min_flights:
             continue
         t = tab.iloc[np.concatenate([pos[f] for f in grp.flight_id])]
-        models = pattern_models(pid, t, grid, args.alpha, args.wedges, args.fit_sample)
+        models = pattern_models(pid, t, grid, args.alpha, sample=args.fit_sample, bands=bands, center=args.center)
         u = models["horizontal"]["path"]["u"]
         n = len(models["horizontal"]["flight_ids"])
         print(f"\n{pid}: {n} flights, defined over u {u[0]:.1f}-{u[-1]:.1f} nm")

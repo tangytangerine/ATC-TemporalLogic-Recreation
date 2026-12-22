@@ -6,9 +6,20 @@ Checks each step of the base learner against an answer known in advance:
   structure   a knee in the centroid is found where it is
   optimiser   the band returned is the true minimum of Eq. (3): its cost is
               what the paper's formula gives for it, no feasible change of
-              the band lowers it, and the gap eps comes out zero
+              the band lowers it, and the gap eps comes out zero, for every
+              band type (constant, wedge, continuous piecewise linear)
+  continuous  continuous piecewise-linear bands: linear between the
+              breakpoints and continuous across them, the exact envelope of
+              flights whose spread grows linearly, the same optimum as the
+              program with every grid point kept (no hull reduction), and a
+              cost between the wedge's and a single strip's
   detection   flights known to be off are flagged and the others are not,
               for a scalar feature and for the horizontal corridor
+  centre      offsets added to the piecewise-linear fit of the centroid:
+              equal to the centroid when the centroid is piecewise linear,
+              otherwise the least-squares continuous fit, linear between the
+              breakpoints; the horizontal reference path straight on every
+              piece; robustness reproduced from the stored model
   scoring     a model reproduces, flight by flight, the robustness it was
               learned with
   occurrences anomalies counted as the paper's tables count them: separate
@@ -73,9 +84,9 @@ def test_detection():
     S[high] += 300.0
     S[low] -= 300.0
     want = sorted(high + low)
-    got = {t: flagged(lm.fit_model(U, S, 3.5 / (40 * LEN), taper=t)) for t in (False, True)}
+    got = {b: flagged(lm.fit_model(U, S, 3.5 / (40 * LEN), bands=b)) for b in lm.BANDS}
     ok = all(v == want for v in got.values())
-    return ok, (f"expected {want}; constant width -> {got[False]}, wedge -> {got[True]}")
+    return ok, f"expected {want}; " + ", ".join(f"{b} -> {v}" for b, v in got.items())
 
 
 def test_horizontal():
@@ -95,26 +106,132 @@ def test_optimiser():
     S = 1000 * (1 - np.exp(-U / 8)) + rng.normal(0, 30, (40, len(U)))
     S[[3, 17, 31]] += np.where((U >= 10) & (U <= 15), 400.0, 0.0)   # three local bumps
     D, alpha, out = S - lm.nanmean(S), 0.002, {}
-    for taper in (False, True):
-        m = lm.fit_model(U, S, alpha, taper=taper)
+    for kind in lm.BANDS:
+        m = lm.fit_model(U, S, alpha, bands=kind)
         w_up, w_lo, eps = np.asarray(m["w_up"]), np.asarray(m["w_lo"]), m["eps"]
         same = abs(cost(D, w_up, w_lo, eps, alpha) - m["cost"]) <= 1e-9 * abs(m["cost"])
-        edges = [int(np.argmin(np.abs(U - p))) for p in m["pieces"]]
+        edges = lm.piece_indices(m)                         # the last edge is one past the end
         best = np.inf
         for _ in range(400):                                 # other bands the model is allowed to have
             a, b = w_up.copy(), w_lo.copy()
-            for i0, i1 in zip(edges[:-1], edges[1:]):
+            if kind == "continuous":                         # move the offsets at the breakpoints
+                kn = np.asarray(m["knots"])
                 for arr in (a, b):
-                    if rng.random() < 0.5:
-                        if taper:
-                            v = np.maximum(arr[[i0, i1 - 1]] + rng.normal(0, 6, 2), 0)
-                            arr[i0:i1] = np.linspace(v[0], v[1], i1 - i0)
-                        else:
-                            arr[i0:i1] = max(arr[i0] + rng.normal(0, 6), 0)
+                    v = np.interp(kn, U, arr)
+                    move = rng.random(len(kn)) < 0.5
+                    v = np.maximum(v + move * rng.normal(0, 6, len(kn)), 0)
+                    arr[:] = np.interp(U, kn, v)
+            else:
+                for i0, i1 in zip(edges[:-1], edges[1:]):
+                    for arr in (a, b):
+                        if rng.random() < 0.5:
+                            if kind == "wedge":
+                                v = np.maximum(arr[[i0, i1 - 1]] + rng.normal(0, 6, 2), 0)
+                                arr[i0:i1] = np.linspace(v[0], v[1], i1 - i0)
+                            else:
+                                arr[i0:i1] = max(arr[i0] + rng.normal(0, 6), 0)
             best = min(best, cost(D, a, b, eps, alpha))
-        out[taper] = same and best >= m["cost"] - 1e-9 * abs(m["cost"]) and eps == 0.0
-    return all(out.values()), (f"cost matches Eq. (3), 800 feasible alternative bands never cheaper, eps = 0: "
-                               f"constant width {out[False]}, wedge {out[True]}")
+        out[kind] = same and best >= m["cost"] - 1e-9 * abs(m["cost"]) and eps == 0.0
+    return all(out.values()), ("cost matches Eq. (3), 400 feasible alternative bands each never cheaper, eps = 0: "
+                               + ", ".join(f"{k} {v}" for k, v in out.items()))
+
+
+def full_program(D, u, pieces, alpha):
+    """Eq. (3) with continuous piecewise-linear bands, every grid point of every flight a row:
+    written out independently of fit_bounds (no hull reduction), for comparison."""
+    from scipy.optimize import linprog
+    N, M = D.shape
+    kn = np.r_[u[pieces[:-1]], u[-1]]
+    K1 = len(kn)
+    H = np.array([np.interp(u, kn, np.eye(K1)[j]) for j in range(K1)]).T     # hat functions, (M, K+1)
+    du = u[1] - u[0]
+    nv = 2 * K1 + 1 + N
+    c = np.r_[du * H.sum(0), du * H.sum(0), -1.0, np.full(N, 1 / (alpha * N))]
+    A, b = [], []
+    for i in range(N):
+        for j in range(M):
+            if not np.isfinite(D[i, j]):
+                continue
+            row = np.zeros(nv); row[:K1] = -H[j]; row[2 * K1] = 0.5; row[2 * K1 + 1 + i] = -1
+            A.append(row); b.append(-D[i, j])
+            row = np.zeros(nv); row[K1:2 * K1] = -H[j]; row[2 * K1] = 0.5; row[2 * K1 + 1 + i] = -1
+            A.append(row); b.append(D[i, j])
+    res = linprog(c, A_ub=np.array(A), b_ub=np.array(b), bounds=[(0, None)] * nv, method="highs")
+    return res.fun
+
+
+def test_continuous():
+    # 1. flights whose spread grows linearly: the band is exactly their envelope
+    z = np.r_[1.0, -1.0, rng.uniform(-1, 1, 38)]
+    S = 100 + 20 * U + np.outer(z, 10 + 4 * U)          # one straight centroid, spread 10 + 4u
+    S -= S.mean(0) - (100 + 20 * U)                     # centroid exactly 100 + 20u
+    m = lm.fit_model(U, S, 1e-6, bands="continuous")    # alpha this small: every flight inside
+    D = S - lm.nanmean(S)
+    env_up, env_lo = D.max(0), -D.min(0)
+    exact = np.allclose(m["w_up"], env_up, atol=1e-6) and np.allclose(m["w_lo"], env_lo, atol=1e-6)
+    strip = lm.fit_model(U, S, 1e-6, bands="constant")
+    # 2. on a bent profile with local bumps: piecewise linear with kinks only at the breakpoints,
+    #    continuous across them, non-negative, and the same optimum as the full program
+    S2 = 1000 * (1 - np.exp(-U / 8)) + rng.normal(0, 30, (30, len(U)))
+    S2[[3, 17]] += np.where((U >= 10) & (U <= 15), 400.0, 0.0)
+    alpha = 0.002
+    m2 = lm.fit_model(U, S2, alpha, bands="continuous")
+    kn = np.asarray(m2["knots"])
+    lin = all(np.allclose(np.interp(U, kn, np.interp(kn, U, np.asarray(m2[w]))), m2[w], atol=1e-8)
+              for w in ("w_up", "w_lo"))
+    nonneg = min(min(m2["w_up"]), min(m2["w_lo"])) >= 0
+    full = full_program(S2 - lm.nanmean(S2), U, np.asarray(lm.piece_indices(m2)), alpha)
+    same_opt = abs(full - m2["cost"]) <= 1e-7 * abs(full)
+    # 3. its cost lies between the wedge's (a larger family) and one strip's (a smaller one)
+    w = lm.fit_model(U, S2, alpha, lm.piece_indices(m2), bands="wedge")["cost"]
+    one = lm.fit_model(U, S2, alpha, [0, len(U)], bands="constant")["cost"]
+    ordered = w <= m2["cost"] + 1e-9 and m2["cost"] <= one + 1e-9
+    ok = exact and lin and nonneg and same_opt and ordered and len(kn) == len(m2["pieces"])
+    return ok, (f"linear spread: band = envelope {exact} (tightness {m['tightness']:.0f} vs strip "
+                f"{strip['tightness']:.0f}); {len(kn) - 1} pieces, linear between and continuous at the "
+                f"breakpoints {lin}, non-negative {nonneg}; cost {m2['cost']:.2f} = full program {full:.2f}: "
+                f"{same_opt}; wedge {w:.2f} <= continuous <= one strip {one:.2f}: {ordered}")
+
+
+def test_center():
+    # 1. a centroid that is already piecewise linear: the fit is the centroid, the model the same
+    base = np.where(U < 12, 50 * U, 600 + 10 * (U - 12))
+    S = base + rng.normal(0, 20, (60, 1)) * np.ones(len(U))       # each flight a constant offset
+    S -= S.mean(0) - base                                         # centroid exactly the knee
+    a = lm.fit_model(U, S, 0.002, bands="continuous")
+    b = lm.fit_model(U, S, 0.002, bands="continuous", center="piecewise")
+    # (the optimal band need not be unique here, so compare the optimum and the verdicts)
+    same = (np.allclose(a["center"], b["center"]) and abs(a["cost"] - b["cost"]) <= 1e-9 * abs(a["cost"])
+            and a["anomalous"] == b["anomalous"])
+    # 2. a curved centroid: the reference is its continuous least-squares fit at the breakpoints
+    S2 = 1000 * (1 - np.exp(-U / 8)) + rng.normal(0, 30, (40, len(U)))
+    m = lm.fit_model(U, S2, 0.002, bands="continuous", center="piecewise")
+    c, cen = np.asarray(m["center"]), np.asarray(m["centroid"])
+    kn = np.asarray(m["knots"])
+    linear = np.allclose(np.interp(U, kn, np.interp(kn, U, c)), c, atol=1e-9)
+    B, _ = lm.band_basis(U, np.asarray(lm.piece_indices(m)), "continuous")
+    orthogonal = np.abs(B.T @ (cen - c)).max() < 1e-6 * np.abs(cen).max()      # normal equations
+    rescored = all(abs(lm.score(m, U, x)[0] - r) < 1e-9 for x, r in zip(S2, m["r"]))
+    # 3. the horizontal reference: straight on every piece, band centred on it
+    n = 30
+    Y = np.tile(U, (n, 1))
+    X = 0.02 * (U - 15) ** 2 / 15 + rng.normal(0, 0.05, (n, len(U)))       # a gentle curve
+    rows = [pd.DataFrame({"flight_id": f"f{i:02d}", "u_nm": U, "x_nm": X[i], "y_nm": Y[i],
+                          "altitude": 300 * U, "speed": 100 + U, "STE": 300 * U, "SPER": 5.0}) for i in range(n)]
+    ms = lm.pattern_models("T", pd.concat(rows, ignore_index=True), U, 0.002, bands="continuous", center="piecewise")
+    h = ms["horizontal"]
+    px, py = np.asarray(h["path"]["x"]), np.asarray(h["path"]["y"])
+    idx = lm.piece_indices(h)
+    straight = all(abs(np.cross(np.c_[px[a + 1:b] - px[a], py[a + 1:b] - py[a]],
+                                [px[b - 1] - px[a], py[b - 1] - py[a]])).max() < 1e-9
+                   for a, b in zip(idx[:-1], idx[1:]) if b - a > 2)
+    lat = lm.cross_track(X, Y, px, py, idx)
+    hor_rescored = all(abs(lm.score(h, U, x)[0] - r) < 1e-9 for x, r in zip(lat, h["r"]))
+    ok = same and linear and orthogonal and rescored and straight and np.allclose(h["center"], 0) and hor_rescored
+    return ok, (f"piecewise-linear centroid unchanged {same}; curved centroid: fit linear between the "
+                f"{len(kn) - 1} pieces {linear}, least squares {orthogonal}, robustness reproduced {rescored}; "
+                f"horizontal path straight on each piece {straight}, centred {np.allclose(h['center'], 0)}, "
+                f"robustness reproduced {hor_rescored}")
 
 
 def test_scoring():
@@ -159,11 +276,14 @@ def test_refit_pieces():
     with a spread that grows with distance, so a band leaking from the last
     piece into the first would show."""
     S = np.minimum(300 * U, 3000) + rng.normal(0, 1, (300, 1)) * (30 + 40 * U)
-    m = lm.fit_model(U, S, 0.0002)
-    m2 = lm.fit_model(U, S, 0.0002, lm.piece_indices(m))
-    same = np.allclose(m["w_up"], m2["w_up"]) and np.allclose(m["w_lo"], m2["w_lo"])
-    return same and len(m["pieces"]) > 2, (f"{len(m['pieces']) - 1} pieces; band at u = {U[0]}: "
-                                           f"+{m['w_up'][0]:.0f} m, after refitting +{m2['w_up'][0]:.0f} m")
+    same = {}
+    for kind in lm.BANDS:
+        m = lm.fit_model(U, S, 0.0002, bands=kind)
+        m2 = lm.fit_model(U, S, 0.0002, lm.piece_indices(m), bands=kind)
+        same[kind] = np.allclose(m["w_up"], m2["w_up"]) and np.allclose(m["w_lo"], m2["w_lo"])
+    return all(same.values()) and len(m["pieces"]) > 2, (
+        f"{len(m['pieces']) - 1} pieces; same band after refitting with the stored breakpoints: "
+        + ", ".join(f"{k} {v}" for k, v in same.items()))
 
 
 def test_features():
@@ -184,7 +304,7 @@ def test_features():
 
 
 def main():
-    tests = [test_structure, test_optimiser, test_detection, test_horizontal, test_scoring, test_occurrences, test_refit_pieces,
+    tests = [test_structure, test_optimiser, test_continuous, test_center, test_detection, test_horizontal, test_scoring, test_occurrences, test_refit_pieces,
              test_features]
     failures = 0
     for t in tests:

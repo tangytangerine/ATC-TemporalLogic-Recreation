@@ -148,6 +148,16 @@ flagged (once per flight and feature) is reported beside them.
   learned. A new-pattern update keeps the existing model and sends the
   flights off to form a pattern of their own. Only the horizontal model
   can call for a new pattern.
+- **Band shape.** By default the upper and lower offsets from the centroid
+  are piecewise linear and continuous across the breakpoints, as in the
+  paper's example regions (Fig. 5); `--bands wedge` lets them jump at a
+  breakpoint and `--bands constant` gives a strip of constant width per
+  piece (the earlier default, still what `incremental_learn.py` uses).
+  `early_detection.py` uses continuous offsets about the piecewise-linear
+  fit of the centroid (`--bands`, `--center`); `docs/early_detection.md`
+  compares that with constant bands. `scripts/compare_bands.py` compares the three
+  on one pattern. The base-learning numbers above were produced with
+  constant bands.
 - **The gap ε of Eq. (3) is always 0.** The paper's tightness term grows
   linearly with the band, so widening the band to make room for a gap
   always costs more than the gap gains (see `fit_bounds` in
